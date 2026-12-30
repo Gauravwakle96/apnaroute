@@ -1,0 +1,59 @@
+{
+  "walk_factor": 1.3,
+  "walk_speed_m_per_min": 75,
+  "wait_factor": 0.5,
+  "auto_fare": {
+    "base": 25,
+    "included_km": 1.5,
+    "per_km": 12,
+    "cap": null
+  },
+  "auto_speed_m_per_min": 250,
+  "auto_min_meters": 350,
+  "auto_max_meters": 6000,
+  "auto_wait_min": 2,
+  "auto_first_service": "05:00",
+  "auto_last_service": "22:30",
+  "service_day": "weekday",
+  "profiles": {
+    "student": {
+      "label": "Student",
+      "default_max_walk": 1000,
+      "default_budget": 20,
+      "ranking": ["fare", "time"]
+    },
+    "elderly": {
+      "label": "Elderly",
+      "default_max_walk": 300,
+      "default_budget": null,
+      "ranking": ["walking", "transfers", "time"]
+    },
+    "wheelchair": {
+      "label": "Wheelchair user",
+      "default_max_walk": 100,
+      "default_budget": null,
+      "ranking": ["verified_access", "transfers", "walking"]
+    },
+    "tourist": {
+      "label": "Tourist",
+      "default_max_walk": 500,
+      "default_budget": null,
+      "ranking": ["fewest_legs", "landmarks", "time"]
+    }
+  },
+  "assumptions": [
+    "Walking distance = straight-line distance x 1.3, at 75 metres per minute. Both are estimates.",
+    "Waiting time before each service = half the route frequency. Estimated.",
+    "Route fare = base fare for the first included stops, plus a charge for each extra stop, capped.",
+    "Auto fare = base fare for the first 1.5 km, plus a per-km charge after that. On-demand autos are demo data and wait about 2 minutes.",
+    "Shared autos run between their first and last service; they are never marked wheelchair accessible unless the data says yes.",
+    "A demo weekday schedule is used; real records must carry source and checked_on.",
+    "Locations and times are demo values until real records replace them."
+  ],
+  "emergency_numbers": [
+    {"label": "Police and general emergency", "number": "112", "tel": "112"},
+    {"label": "Medical emergency", "number": "108", "tel": "108"},
+    {"label": "Children helpline", "number": "1098", "tel": "1098"},
+    {"label": "Women helpline", "number": "181", "tel": "181"}
+  ]
+}

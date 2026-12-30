@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ApnaRoute - Plan journeys in Chhatrapati Sambhajinagar</title>
+  <meta name="description" content="ApnaRoute is a student hackathon prototype journey planner for Chhatrapati Sambhajinagar. Demo data.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;600;700&family=Noto+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to main content</a>
+
+  <div class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="topbar-controls" role="group" aria-label="Display settings" data-i18n-aria="displaySettings">
+        <button type="button" id="btn-large-text" class="util-btn" aria-pressed="false" data-i18n="textSize">Large text</button>
+        <button type="button" id="btn-contrast" class="util-btn" aria-pressed="false" data-i18n="contrast">High contrast</button>
+        <div class="lang-group" role="group" aria-label="Language" data-i18n-aria="language">
+          <button type="button" class="util-btn lang-btn" data-lang="en" aria-pressed="true" lang="en">English</button>
+          <button type="button" class="util-btn lang-btn" data-lang="hi" aria-pressed="false" lang="hi">हिंदी</button>
+          <button type="button" class="util-btn lang-btn" data-lang="mr" aria-pressed="false" lang="mr">मराठी</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <div class="brand">
+        <a class="brand-link" href="#/plan">
+          <span class="brand-name">ApnaRoute</span>
+          <span class="brand-tag" data-i18n="tagline">Your City. Your Route. Your Journey.</span>
+        </a>
+      </div>
+      <nav class="main-nav" aria-label="Main menu" data-i18n-aria="navLabel">
+        <a href="#/plan" class="nav-link" data-view="plan" aria-current="page" data-i18n="navPlan">Plan Journey</a>
+        <a href="#/trips" class="nav-link" data-view="trips" data-i18n="navTrips">My Trips</a>
+        <a href="#/help" class="nav-link" data-view="help" data-i18n="navHelp">Help</a>
+        <a href="#/feedback" class="nav-link" data-view="feedback" data-i18n="navFeedback">Feedback</a>
+      </nav>
+    </div>
+  </header>
+
+  <noscript>
+    <p class="wrap notice" data-i18n="noscript">ApnaRoute needs JavaScript. Turn on JavaScript in your browser to use the planner.</p>
+  </noscript>
+
+  <main id="main" class="wrap main" tabindex="-1">
+    <!-- ===================== Plan Journey ===================== -->
+    <section id="view-plan" class="view" aria-labelledby="plan-heading">
+      <h1 id="plan-heading" tabindex="-1" data-i18n="planHeading">Plan a journey</h1>
+      <p class="lead" data-i18n="planIntro">Compare bus, shared auto and walking options for your trip. Pick what fits your budget, walking limit and access needs.</p>
+      <p class="notice notice-demo">
+        <span class="tag tag-demo" data-i18n="demoTag">Demo</span>
+        <span data-i18n="demoNotice">Demo data: all stops, timetables, fares and journeys in this prototype are demo records. Confirm before you travel.</span>
+      </p>
+
+      <form id="plan-form" class="panel form-grid" novalidate>
+        <div class="field">
+          <label for="from" data-i18n="from">From</label>
+          <select id="from" name="from" required></select>
+        </div>
+        <div class="field">
+          <label for="to" data-i18n="to">To</label>
+          <select id="to" name="to" required></select>
+        </div>
+        <div class="field">
+          <label for="time" data-i18n="time">Time</label>
+          <input id="time" name="time" type="time" value="09:00">
+        </div>
+        <div class="field">
+          <label for="profile" data-i18n="profile">Profile</label>
+          <select id="profile" name="profile"></select>
+          <p id="profile-hint" class="hint" aria-live="polite"></p>
+        </div>
+        <div class="field">
+          <label for="budget" data-i18n="budget">Budget (₹, optional)</label>
+          <input id="budget" name="budget" type="number" min="0" step="1" inputmode="numeric" placeholder="No limit" data-i18n-placeholder="budgetPlaceholder">
+        </div>
+        <div class="field">
+          <label for="max-walk" data-i18n="maxWalk">Maximum walking (metres)</label>
+          <input id="max-walk" name="max_walk" type="number" min="0" step="10" inputmode="numeric" value="1000">
+        </div>
+        <div class="field field-full">
+          <label for="nl-text" data-i18n="nlLabel">Describe your trip (optional)</label>
+          <textarea id="nl-text" name="nl_text" rows="2" placeholder="Example: Student, Railway Station to MIT College, budget 20" data-i18n-placeholder="nlPlaceholder"></textarea>
+          <p class="hint" data-i18n="nlPrivacy">Do not type names or phone numbers. Text goes to the AI helper only when the helper server is running.</p>
+        </div>
+        <div class="field field-full form-actions">
+          <button type="submit" id="find-btn" class="btn btn-primary" data-i18n="find">Find My Journey</button>
+        </div>
+        <div id="priority-note" class="field-full priority-note" hidden>
+          <span data-i18n="priorityLabel">Preference from your text:</span>
+          <strong id="priority-text"></strong>
+          <button type="button" id="clear-priority" class="link-btn" data-i18n="clearPreference">Clear preference</button>
+        </div>
+        <p id="form-error" class="form-message form-message-error field-full" role="alert" hidden></p>
+        <p id="form-status" class="form-message form-message-ok field-full" role="status" hidden></p>
+      </form>
+
+      <div id="results" aria-live="polite"></div>
+      <div id="booking"></div>
+      <div id="ticket"></div>
+
+      <section class="section" aria-labelledby="nearby-heading">
+        <h2 id="nearby-heading" data-i18n="nearbyHeading">Nearby stops and timetables</h2>
+        <p data-i18n="nearbyIntro">Pick an area to see its stops and timetables. All times are demo data.</p>
+        <div class="panel">
+          <div class="field area-picker">
+            <label for="area-select" data-i18n="chooseArea">Choose an area</label>
+            <select id="area-select"></select>
+          </div>
+          <div id="area-stops"></div>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="profiles-heading">
+        <h2 id="profiles-heading" data-i18n="profilesHeading">How profiles rank journeys</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="thProfile">Profile</th>
+                <th scope="col" data-i18n="thWalk">Default walking limit</th>
+                <th scope="col" data-i18n="thRank">Ranking</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" data-i18n="profiles.student">Student</th>
+                <td>1000 m</td>
+                <td data-i18n="rankStudent">Fare, then time</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="profiles.elderly">Elderly</th>
+                <td>300 m</td>
+                <td data-i18n="rankElderly">Walking, then transfers</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="profiles.wheelchair">Wheelchair user</th>
+                <td>100 m</td>
+                <td data-i18n="rankWheelchair">Verified access, then transfers, then walking</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="profiles.tourist">Tourist</th>
+                <td>500 m</td>
+                <td data-i18n="rankTourist">Fewest legs, then time</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="about-heading">
+        <h2 id="about-heading" data-i18n="aboutHeading">About this prototype</h2>
+        <p data-i18n="aboutIntro">ApnaRoute is a student hackathon prototype for Chhatrapati Sambhajinagar. It is not a government website.</p>
+        <div class="table-wrap">
+          <table class="data-table data-table-narrow">
+            <tbody>
+              <tr>
+                <th scope="row" data-i18n="statStops">Stops</th>
+                <td id="stat-stops">25</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="statTrips">Trips</th>
+                <td id="stat-trips">6</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="statOptions">Journey options</th>
+                <td id="stat-options">18</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="dataLastChecked">Data last checked</th>
+                <td id="stat-checked">2026-12-30</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="dataSource">Source</th>
+                <td data-i18n="dataSourceValue">Hackathon demo records</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note" data-i18n="dataRule">A record marked real needs a source and a checked date. Records without them stay demo and show a Demo tag. Stops marked unknown for wheelchair access are never shown as accessible.</p>
+      </section>
+    </section>
+
+    <!-- ===================== Travel ===================== -->
+    <section id="view-travel" class="view" aria-labelledby="travel-heading" hidden>
+      <div id="travel-root"></div>
+    </section>
+
+    <!-- ===================== My Trips ===================== -->
+    <section id="view-trips" class="view" aria-labelledby="trips-heading" hidden>
+      <h1 id="trips-heading" tabindex="-1" data-i18n="tripsHeading">My Trips</h1>
+      <p class="lead" data-i18n="tripsIntro">Tickets, passes, completed journeys and feedback saved in this browser.</p>
+      <div class="trips-toolbar">
+        <button type="button" id="clear-data" class="btn btn-secondary" data-i18n="clearData">Clear my data</button>
+      </div>
+      <p id="trips-status" class="form-message form-message-ok" role="status" hidden></p>
+
+      <section class="section" aria-labelledby="trips-tickets-heading">
+        <h2 id="trips-tickets-heading" data-i18n="tripsTickets">Tickets</h2>
+        <div id="trips-tickets" class="record-list"></div>
+      </section>
+      <section class="section" aria-labelledby="trips-passes-heading">
+        <h2 id="trips-passes-heading" data-i18n="tripsPasses">Demo passes</h2>
+        <div id="trips-passes" class="record-list"></div>
+      </section>
+      <section class="section" aria-labelledby="trips-completed-heading">
+        <h2 id="trips-completed-heading" data-i18n="tripsCompleted">Completed journeys</h2>
+        <div id="trips-completed" class="record-list"></div>
+      </section>
+      <section class="section" aria-labelledby="trips-feedback-heading">
+        <h2 id="trips-feedback-heading" data-i18n="tripsFeedback">Feedback</h2>
+        <div id="trips-feedback" class="record-list"></div>
+      </section>
+    </section>
+
+    <!-- ===================== Help ===================== -->
+    <section id="view-help" class="view" aria-labelledby="help-heading" hidden>
+      <h1 id="help-heading" tabindex="-1" data-i18n="helpHeading">Help</h1>
+      <p class="lead" data-i18n="helpIntro">Emergency numbers, how to use ApnaRoute, lost and found, and data limits.</p>
+
+      <section class="panel emergency-panel" aria-labelledby="help-emergency-heading">
+        <h2 id="help-emergency-heading" data-i18n="emergencyHeading">Emergency numbers</h2>
+        <p data-i18n="emergencyNote">Tap a number to call. ApnaRoute does not call or alert anyone. You choose whether to call.</p>
+        <div class="emergency-links">
+          <a class="emergency-call" href="tel:112"><span class="emergency-number">112</span> <span data-i18n="emergencyPolice">Police and general emergency</span></a>
+          <a class="emergency-call" href="tel:108"><span class="emergency-number">108</span> <span data-i18n="emergencyMedical">Medical emergency</span></a>
+          <a class="emergency-call" href="tel:1098"><span class="emergency-number">1098</span> <span data-i18n="emergencyChildren">Children helpline</span></a>
+          <a class="emergency-call" href="tel:181"><span class="emergency-number">181</span> <span data-i18n="emergencyWomen">Women helpline</span></a>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="help-how-heading">
+        <h2 id="help-how-heading" data-i18n="helpHowHeading">How to use ApnaRoute</h2>
+        <ol class="help-steps">
+          <li data-i18n="helpHow1">Plan: choose From, To, time, profile, budget and walking limit. Press Find My Journey.</li>
+          <li data-i18n="helpHow2">Compare up to 3 options. Select one and choose the number of passengers.</li>
+          <li data-i18n="helpHow3">Create a demo ticket. Press Start Journey for steps and simulated tracking.</li>
+          <li data-i18n="helpHow4">Share Trip, Emergency and Report Problem stay at the bottom during travel.</li>
+          <li data-i18n="helpHow5">After the trip, rate the journey and save feedback. My Trips keeps your records.</li>
+        </ol>
+      </section>
+
+      <section class="section" aria-labelledby="help-lost-heading">
+        <h2 id="help-lost-heading" data-i18n="helpLostHeading">Lost and found</h2>
+        <p data-i18n="helpLostText">Use Feedback and choose Lost item. The report gets a reference ID and is saved on this device only. It is not sent to any operator or authority.</p>
+        <p><a class="btn btn-secondary" href="#/feedback" data-i18n="helpGoFeedback">Report a lost item or send feedback</a></p>
+      </section>
+
+      <section class="section" aria-labelledby="help-data-heading">
+        <h2 id="help-data-heading" data-i18n="helpDataHeading">Demo data and limits</h2>
+        <p data-i18n="helpDataText">This is a student hackathon prototype, not a government website. Stops, timetables, fares, journeys and wheelchair values are demo data. There is no real booking, no payment, no live GPS and no live crowd data.</p>
+        <p><a class="text-link" href="#/plan" data-i18n="backHome">Go to Plan Journey</a></p>
+      </section>
+    </section>
+
+    <!-- ===================== Feedback ===================== -->
+    <section id="view-feedback" class="view" aria-labelledby="feedback-heading" hidden>
+      <h1 id="feedback-heading" tabindex="-1" data-i18n="feedbackHeading">Give feedback</h1>
+      <p class="lead" data-i18n="feedbackIntro">Tell us about a journey or the app. Records are saved on this device only.</p>
+
+      <div id="fb-emergency" class="panel emergency-panel">
+        <h2 data-i18n="dangerHeading">In danger or need urgent help?</h2>
+        <p data-i18n="dangerText">Call the emergency numbers first. ApnaRoute does not call or alert anyone.</p>
+        <div class="emergency-links">
+          <a class="emergency-call" href="tel:112"><span class="emergency-number">112</span> <span data-i18n="emergencyPolice">Police and general emergency</span></a>
+          <a class="emergency-call" href="tel:108"><span class="emergency-number">108</span> <span data-i18n="emergencyMedical">Medical emergency</span></a>
+          <a class="emergency-call" href="tel:1098"><span class="emergency-number">1098</span> <span data-i18n="emergencyChildren">Children helpline</span></a>
+          <a class="emergency-call" href="tel:181"><span class="emergency-number">181</span> <span data-i18n="emergencyWomen">Women helpline</span></a>
+        </div>
+        <p id="fb-danger-note" class="danger-note" hidden data-i18n="dangerCallFirst">For danger or assault, call the emergency numbers first.</p>
+      </div>
+
+      <form id="feedback-form" class="panel form-grid" novalidate>
+        <div class="field field-full">
+          <label for="fb-trip" data-i18n="fbTrip">Journey (optional)</label>
+          <select id="fb-trip"></select>
+        </div>
+
+        <fieldset class="field field-full radio-group">
+          <legend data-i18n="fbRating">Rating (1 to 5, optional)</legend>
+          <label class="radio"><input type="radio" name="fb-rating" value="" checked> <span data-i18n="ratingNone">No rating</span></label>
+          <label class="radio"><input type="radio" name="fb-rating" value="1"> <span data-i18n="rating1">1 - Very bad</span></label>
+          <label class="radio"><input type="radio" name="fb-rating" value="2"> <span data-i18n="rating2">2 - Bad</span></label>
+          <label class="radio"><input type="radio" name="fb-rating" value="3"> <span data-i18n="rating3">3 - Okay</span></label>
+          <label class="radio"><input type="radio" name="fb-rating" value="4"> <span data-i18n="rating4">4 - Good</span></label>
+          <label class="radio"><input type="radio" name="fb-rating" value="5"> <span data-i18n="rating5">5 - Very good</span></label>
+        </fieldset>
+
+        <fieldset class="field field-full radio-group">
+          <legend data-i18n="fbType">Type</legend>
+          <label class="radio"><input type="radio" name="fb-type" value="feedback" checked> <span data-i18n="typeFeedback">Feedback</span></label>
+          <label class="radio"><input type="radio" name="fb-type" value="complaint"> <span data-i18n="typeComplaint">Complaint</span></label>
+          <label class="radio"><input type="radio" name="fb-type" value="suggestion"> <span data-i18n="typeSuggestion">Suggestion</span></label>
+          <label class="radio"><input type="radio" name="fb-type" value="lost"> <span data-i18n="typeLost">Lost item</span></label>
+        </fieldset>
+
+        <div class="field">
+          <label for="fb-category" data-i18n="fbCategory">Category</label>
+          <select id="fb-category" required>
+            <option value="" data-i18n="catPlaceholder">Select a category</option>
+            <option value="late_bus" data-i18n="catLate">Late bus</option>
+            <option value="driver_behaviour" data-i18n="catDriver">Driver behaviour</option>
+            <option value="wrong_fare" data-i18n="catFare">Wrong fare</option>
+            <option value="accessibility" data-i18n="catAccess">Accessibility</option>
+            <option value="safety" data-i18n="catSafety">Safety</option>
+            <option value="other" data-i18n="catOther">Other</option>
+          </select>
+        </div>
+
+        <div class="field field-full" id="fb-lost-field" hidden>
+          <label for="fb-lost" data-i18n="fbLostDetails">Lost item details (item, place and time)</label>
+          <textarea id="fb-lost" rows="2" placeholder="Example: blue water bottle, left on R1 bus near CIDCO around 9:15 AM" data-i18n-placeholder="fbLostPlaceholder"></textarea>
+        </div>
+
+        <div class="field field-full">
+          <label for="fb-message" data-i18n="fbMessage">Message</label>
+          <textarea id="fb-message" rows="4" placeholder="Write what happened. Do not include names, phone numbers or other personal details." data-i18n-placeholder="fbMessagePlaceholder"></textarea>
+        </div>
+
+        <div class="field field-full form-actions">
+          <button type="submit" id="fb-submit" class="btn btn-primary" data-i18n="saveFeedback">Save feedback</button>
+        </div>
+        <p id="fb-error" class="form-message form-message-error field-full" role="alert" hidden></p>
+      </form>
+
+      <div id="fb-confirmation" role="status"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p data-i18n="footerNote">Student hackathon prototype. Not a government website. Some data is demo data.</p>
+      <p><span data-i18n="footerCheckedLabel">Data last checked</span>: <span id="footer-date">2026-12-30</span></p>
+    </div>
+  </footer>
+
+  <script src="js/data.js"></script>
+  <script src="js/i18n.js"></script>
+  <script src="js/planner.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
