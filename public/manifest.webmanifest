@@ -1,0 +1,18 @@
+{
+  "name": "ApnaRoute",
+  "short_name": "ApnaRoute",
+  "description": "AI-powered inclusive urban mobility planner for Chhatrapati Sambhajinagar.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8faf7",
+  "theme_color": "#245B45",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

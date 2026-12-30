@@ -109,6 +109,18 @@ test('nlparse: supports English, Hindi, Marathi, and Kannada', () => {
   assert.ok(nlparseSrc.includes('ಕಡಿಮೆ ನಡಿಗೆ'), 'Missing Kannada less-walking keyword')
 })
 
+test('frontend: PWA manifest, service worker, voice helper, and Leaflet OSM map exist', () => {
+  assert.ok(fs.existsSync(path.join(root, 'public/manifest.webmanifest')), 'Missing manifest.webmanifest')
+  assert.ok(fs.existsSync(path.join(root, 'public/sw.js')), 'Missing service worker sw.js')
+  assert.ok(fs.existsSync(path.join(root, 'src/lib/voice.ts')), 'Missing voice helper src/lib/voice.ts')
+  const mapSrc = read('src/components/JourneyMap.tsx')
+  assert.ok(mapSrc.includes('tile.openstreetmap.org'), 'Missing OpenStreetMap tile layer in JourneyMap.tsx')
+  assert.ok(mapSrc.includes('Switch to schematic'), 'Missing offline schematic fallback toggle')
+  const indexHtml = read('index.html')
+  assert.ok(indexHtml.includes('manifest.webmanifest'), 'Manifest not linked in index.html')
+  assert.ok(indexHtml.includes('/sw.js'), 'Service worker not registered in index.html')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
