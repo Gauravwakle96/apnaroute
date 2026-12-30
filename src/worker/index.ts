@@ -31,6 +31,7 @@ type Env = {
   ASSETS: Fetcher
   GEMINI_API_KEY?: string
   GEMINI_MODEL?: string
+  ADMIN_API_KEY?: string
 }
 
 const app = new Hono<{ Bindings: Env }>()
@@ -404,6 +405,72 @@ function executeBackendTool(name: string, args: Record<string, unknown>): Record
       closest: result.closest ? summarizeJourney(result.closest, input) : null,
     }
   }
+  if (name === 'get_journey_progress') {
+    const lat = asNum(args.lat)
+    const lng = asNum(args.lng)
+    const stopIds = Array.isArray(args.stopIds) ? args.stopIds.filter((x): x is string => typeof x === 'string') : []
+    if (lat === null || lng === null || stopIds.length === 0) {
+      return { ok: false, error: 'Provide lat, lng, and stopIds.' }
+    }
+    let nearestStopId = stopIds[0]
+    let nearestMeters = Number.POSITIVE_INFINITY
+    for (const id of stopIds) {
+      const s = stopById.get(id)
+      if (!s) continue
+      const d = straightMeters(lat, lng, s.lat, s.lng)
+      if (d < nearestMeters) {
+        nearestMeters = d
+        nearestStopId = id
+      }
+    }
+    const dest = stopById.get(stopIds[stopIds.length - 1])
+    const remainingMeters = dest ? Math.round(straightMeters(lat, lng, dest.lat, dest.lng)) : null
+    const idx = stopIds.indexOf(nearestStopId)
+    return {
+      ok: true,
+      trackingSource: 'user_gps',
+      vehicleGpsConnected: false,
+      nearestStopId,
+      nearestStopDistanceMeters: Math.round(nearestMeters),
+      nextStopId: idx < stopIds.length - 1 ? stopIds[idx + 1] : null,
+      remainingMeters,
+      progressPercent: stopIds.length > 1 ? Math.round((idx / (stopIds.length - 1)) * 100) : 100,
+      deviated: nearestMeters > 700,
+    }
+  }
+  if (name === 'explain_journey') {
+    const input = parsePlanInput(args)
+    if (!input) return { ok: false, error: 'Provide valid fromId and toId to explain.' }
+    const result = planJourneys(input)
+    const best = result.options[0] ?? result.closest
+    if (!best) return { ok: false, error: 'No journey found for these inputs.' }
+    const lang = asApiLang(args.lang)
+    const next = result.options[1]
+    const data: ExplainData = {
+      profile: input.profile,
+      fromName: stopById.get(input.fromId)?.name ?? input.fromId,
+      toName: stopById.get(input.toId)?.name ?? input.toId,
+      best: {
+        minutes: best.totalMinutes,
+        fare: best.totalFare,
+        walking: best.walkingMeters,
+        transfers: best.transfers,
+        depart: fmtMin(best.departMin),
+        arrive: fmtMin(best.arriveMin),
+        wheelchair: best.wheelchair,
+        demo: best.dataType !== 'real',
+      },
+      next: next
+        ? { minutes: next.totalMinutes, fare: next.totalFare, walking: next.walkingMeters, transfers: next.transfers }
+        : undefined,
+      budget: input.budget,
+      maxWalk: input.maxWalk,
+      closest: !result.options.length && result.closest
+        ? { minutes: best.totalMinutes, fare: best.totalFare, walking: best.walkingMeters }
+        : undefined,
+    }
+    return { ok: true, lang, explanation: lang === 'kn' ? templateExplainKn(data) : templateExplain(lang, data) }
+  }
   return { ok: false, error: `Unknown function: ${name}` }
 }
 
@@ -487,6 +554,33 @@ const GEMINI_TOOLS = [
             profile: { type: 'STRING', enum: VALID_PROFILES },
             budget: { type: 'NUMBER' },
             maxWalk: { type: 'NUMBER' },
+          },
+          required: ['fromId', 'toId'],
+        },
+      },
+      {
+        name: 'get_journey_progress',
+        description: 'Compute user GPS progress, nearest stop, next stop, remaining distance, and route deviation.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            lat: { type: 'NUMBER' },
+            lng: { type: 'NUMBER' },
+            stopIds: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+          required: ['lat', 'lng', 'stopIds'],
+        },
+      },
+      {
+        name: 'explain_journey',
+        description: 'Generate a deterministic grounded explanation of the recommended journey in EN, HI, MR, or KN.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            fromId: { type: 'STRING' },
+            toId: { type: 'STRING' },
+            profile: { type: 'STRING', enum: VALID_PROFILES },
+            lang: { type: 'STRING', enum: ['en', 'hi', 'mr', 'kn'] },
           },
           required: ['fromId', 'toId'],
         },
@@ -868,9 +962,32 @@ app.post('/api/feedback', async (c) => {
   return c.json({ ok: true, reference, status: 'pending' }, 201)
 })
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+function checkAdminAuth(env: Env, req: Request): { ok: true } | { ok: false; status: 401 | 503; error: string } {
+  if (!env.ADMIN_API_KEY || env.ADMIN_API_KEY.trim().length < 8) {
+    return { ok: false, status: 503, error: 'Admin write endpoints are disabled until ADMIN_API_KEY is configured.' }
+  }
+  const auth = req.headers.get('authorization') || ''
+  const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : ''
+  const headerKey = (req.headers.get('x-admin-key') || '').trim()
+  const supplied = bearer || headerKey
+  if (!supplied || !timingSafeEqualStr(supplied, env.ADMIN_API_KEY.trim())) {
+    return { ok: false, status: 401, error: 'Unauthorized: valid admin API key required.' }
+  }
+  return { ok: true }
+}
+
 app.get('/api/admin/feedback', (c) => c.json({ ok: true, count: feedbackStore.length, reports: feedbackStore }))
 
 app.post('/api/admin/feedback/:reference/verify', async (c) => {
+  const auth = checkAdminAuth(c.env, c.req.raw)
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status)
   const ref = c.req.param('reference')
   const report = feedbackStore.find((r) => r.reference === ref)
   if (!report) return c.json({ error: 'Feedback report not found.' }, { status: 404 })

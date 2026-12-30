@@ -219,8 +219,9 @@ export function JourneyMap({ journey, lang, fromId, toId }: { journey: Journey; 
       )}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-line bg-panel px-4 py-2.5 text-xs text-body">
         <span className="inline-flex items-center gap-2"><span className="h-0.5 w-5 bg-[#7F9588]" aria-hidden />Walk (estimated)</span>
-        <span className="inline-flex items-center gap-2"><span className="h-1.5 w-5 rounded-full bg-pine" aria-hidden />Bus route</span>
+        <span className="inline-flex items-center gap-2"><span className="h-1.5 w-5 rounded-full bg-pine" aria-hidden />Bus route (stop-to-stop)</span>
         <span className="inline-flex items-center gap-2"><span className="h-0.5 w-5 border-t-2 border-dashed border-[#C99A2E]" aria-hidden />Auto (estimated)</span>
+        <span className="ml-auto text-[11px] text-faint">Polylines connect stop coordinates; road-level GTFS shapes pending.</span>
       </div>
     </div>
   )

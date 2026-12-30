@@ -73,7 +73,7 @@ test('worker: exposes all required REST API endpoints', () => {
   }
 })
 
-test('worker: declares all 6 Gemini function-calling tools', () => {
+test('worker: declares all 8 Gemini function-calling tools', () => {
   const tools = [
     'search_routes',
     'compare_routes',
@@ -81,18 +81,22 @@ test('worker: declares all 6 Gemini function-calling tools', () => {
     'get_schedules',
     'check_accessibility',
     'replan_journey',
+    'get_journey_progress',
+    'explain_journey',
   ]
   for (const t of tools) {
     assert.ok(workerSrc.includes(`name: '${t}'`), `Missing Gemini tool declaration: ${t}`)
   }
 })
 
-test('worker: implements rate limiting, retry, data trust, and audit log', () => {
+test('worker: implements rate limiting, retry, data trust, audit log, and admin auth', () => {
   assert.ok(workerSrc.includes('checkRateLimit'), 'Missing rate limiter')
   assert.ok(workerSrc.includes('fetchGeminiWithRetry'), 'Missing Gemini retry wrapper')
   assert.ok(workerSrc.includes('dataTrust'), 'Missing data trust layer')
   assert.ok(workerSrc.includes('logAudit'), 'Missing admin audit logger')
   assert.ok(workerSrc.includes('tagCategories'), 'Missing route category tagger')
+  assert.ok(workerSrc.includes('checkAdminAuth'), 'Missing admin auth guard')
+  assert.ok(workerSrc.includes('timingSafeEqualStr'), 'Missing constant-time key comparison')
   assert.ok(workerSrc.includes('429'), 'Missing 429 Too Many Requests handling')
   assert.ok(workerSrc.includes("vehicleGpsConnected: false"), 'Must distinguish user GPS from vehicle GPS')
 })
