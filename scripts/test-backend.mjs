@@ -162,6 +162,14 @@ test('db & docs: D1/SQLite migration schema and demo script exist', () => {
   assert.ok(fs.existsSync(path.join(root, 'DEMO_SCENARIOS.md')), 'Missing DEMO_SCENARIOS.md')
 })
 
+test('accessibility: temporary mobility presets and visual-alerts note exist', () => {
+  const accSrc = read('src/pages/Accessibility.tsx')
+  assert.ok(accSrc.includes('No medical information is collected'), 'Missing privacy-safe temporary mobility note')
+  assert.ok(accSrc.includes('Reduced walking (200 m)'), 'Missing reduced walking preset')
+  assert.ok(accSrc.includes('Heavy luggage (250 m)'), 'Missing heavy luggage preset')
+  assert.ok(accSrc.includes('hearing-impaired commuters'), 'Missing hearing-impaired visual alerts note')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)

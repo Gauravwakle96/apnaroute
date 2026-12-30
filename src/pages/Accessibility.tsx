@@ -79,8 +79,48 @@ export function Accessibility() {
                 )}
               </Field>
             </div>
+            <div className="rounded-[var(--radius-md)] border border-line bg-raise p-4">
+              <p className="text-sm font-medium text-ink">Temporary mobility &amp; situational needs</p>
+              <p className="mt-1 text-xs text-faint">
+                No medical information is collected. Choose a quick preset to adjust walking and transfer limits for this journey only.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => updateSettings({ defaultProfile: 'elderly', defaultMaxWalk: 200 })}
+                >
+                  Reduced walking (200 m)
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => updateSettings({ defaultProfile: 'elderly', defaultMaxWalk: 250 })}
+                >
+                  Heavy luggage (250 m)
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => updateSettings({ defaultProfile: 'newcomer', defaultMaxWalk: 300 })}
+                >
+                  Travelling with child (300 m)
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => updateSettings({ defaultProfile: 'wheelchair', defaultMaxWalk: 150 })}
+                >
+                  Avoid stairs / step-free (150 m)
+                </Button>
+              </div>
+            </div>
             <p className="rounded-[var(--radius-md)] bg-well p-3.5 text-sm leading-relaxed text-body">
-              For the <strong className="font-medium text-ink">Wheelchair user</strong> profile, a stop, bus or auto is never called accessible unless the data says yes. Unconfirmed access is shown as “not confirmed” with a warning.
+              For the <strong className="font-medium text-ink">Wheelchair user</strong> profile, a stop, bus or auto is never called accessible unless the data says yes. Unconfirmed access is shown as “not confirmed” with a warning. All journey alerts also appear visually on screen (no sound required) for hearing-impaired commuters.
             </p>
           </div>
         </section>
