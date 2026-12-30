@@ -2,6 +2,7 @@ import { MotionConfig } from 'motion/react'
 import { useEffect } from 'react'
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router'
 
+import { AiCopilot } from './components/AiCopilot'
 import { Footer } from './components/Footer'
 import { Nav } from './components/Nav'
 import { ToastProvider } from './components/Toast'
@@ -50,6 +51,7 @@ export function App() {
                 </Routes>
               </main>
               <Footer />
+              <AiCopilot />
             </div>
           </ToastProvider>
         </StoreProvider>

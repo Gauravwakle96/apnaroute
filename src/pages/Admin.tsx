@@ -1,4 +1,5 @@
-import { Check, RotateCcw, Trash2 } from 'lucide-react'
+import { Check, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { Button } from '../components/Button'
 import { EmptyState } from '../components/EmptyState'
@@ -7,6 +8,32 @@ import { ROUTES, STOPS, stopName } from '../data'
 import { useStore } from '../lib/store'
 import { useDocumentTitle } from '../lib/useDocumentTitle'
 import { ISSUES } from './Feedback'
+
+type DataQuality = {
+  checkedAt: string
+  summary: {
+    stops: number
+    routes: number
+    duplicateStops: number
+    missingCoordinates: number
+    unknownWheelchairStops: number
+    unknownWheelchairRoutes: number
+    invalidRouteStops: number
+    nonMonotonicRoutes: number
+  }
+}
+type AnalyticsSummary = {
+  routeSearches: number
+  aiChatRequests: number
+  functionCalls: number
+  aiErrors: number
+  aiRetries: number
+  fallbackUsed: number
+  replans: number
+  rateLimited: number
+  privacyNote: string
+}
+type AuditEntry = { id: string; action: string; target: string; note?: string; at: string }
 
 function Bar({ label, value, max, tone = 'pine' }: { label: string; value: number; max: number; tone?: 'pine' | 'amber' }) {
   const pct = max > 0 ? Math.round((value / max) * 100) : 0
@@ -27,6 +54,38 @@ export function Admin() {
   useDocumentTitle('Admin')
   const { settings, feedback, setFeedbackStatus, removeFeedback } = useStore()
   const lang = settings.lang
+  const [quality, setQuality] = useState<DataQuality | null>(null)
+  const [stats, setStats] = useState<AnalyticsSummary | null>(null)
+  const [audit, setAudit] = useState<AuditEntry[]>([])
+  const [apiLoading, setApiLoading] = useState(false)
+  const [apiError, setApiError] = useState<string | null>(null)
+
+  const loadBackend = useCallback(async () => {
+    setApiLoading(true)
+    setApiError(null)
+    try {
+      const [qRes, aRes, auRes] = await Promise.all([
+        fetch('/api/admin/data-quality'),
+        fetch('/api/analytics/summary'),
+        fetch('/api/admin/audit'),
+      ])
+      if (qRes.ok) setQuality((await qRes.json()) as DataQuality)
+      if (aRes.ok) setStats((await aRes.json()) as AnalyticsSummary)
+      if (auRes.ok) {
+        const data = (await auRes.json()) as { entries?: AuditEntry[] }
+        setAudit(data.entries ?? [])
+      }
+      if (!qRes.ok && !aRes.ok) setApiError('Backend admin APIs unavailable right now.')
+    } catch {
+      setApiError('Offline or worker API not reachable.')
+    } finally {
+      setApiLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadBackend()
+  }, [loadBackend])
 
   const total = feedback.length
   const pending = feedback.filter((f) => f.status === 'pending').length
@@ -159,6 +218,75 @@ export function Admin() {
           ) : (
             <EmptyState title="No reports" body="Citizen reports sent from the Report an issue page appear here." />
           )}
+        </div>
+      </section>
+
+      <section aria-labelledby="backend-h" className="border-t border-line px-4 py-8 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="size-5 text-pine" aria-hidden />
+            <h2 id="backend-h" className="text-xl font-semibold tracking-[-0.02em] text-ink">
+              Live Data Quality, Analytics &amp; Audit Log
+            </h2>
+          </div>
+          <Button size="sm" variant="outline" loading={apiLoading} icon={<RefreshCw className="size-4" aria-hidden />} onClick={loadBackend}>
+            Refresh backend metrics
+          </Button>
+        </div>
+
+        {apiError && <p className="mt-3 text-sm text-faint">{apiError}</p>}
+
+        <div className="mt-5 grid gap-6 lg:grid-cols-3">
+          <div className="rounded-[var(--radius-lg)] border border-line bg-panel p-5 shadow-card">
+            <h3 className="text-base font-semibold text-ink">Data quality audit</h3>
+            {quality ? (
+              <ul className="mt-3 space-y-2 text-sm text-body">
+                <li className="flex justify-between"><span>Duplicate stops</span><span className="font-medium text-ink">{quality.summary.duplicateStops}</span></li>
+                <li className="flex justify-between"><span>Missing coordinates</span><span className="font-medium text-ink">{quality.summary.missingCoordinates}</span></li>
+                <li className="flex justify-between"><span>Unknown stop access</span><span className="font-medium text-ink">{quality.summary.unknownWheelchairStops}</span></li>
+                <li className="flex justify-between"><span>Unknown bus access</span><span className="font-medium text-ink">{quality.summary.unknownWheelchairRoutes}</span></li>
+                <li className="flex justify-between"><span>Invalid route stops</span><span className="font-medium text-ink">{quality.summary.invalidRouteStops}</span></li>
+                <li className="flex justify-between"><span>Non-monotonic routes</span><span className="font-medium text-ink">{quality.summary.nonMonotonicRoutes}</span></li>
+              </ul>
+            ) : (
+              <p className="mt-3 text-sm text-faint">Load backend metrics to inspect live dataset checks.</p>
+            )}
+          </div>
+
+          <div className="rounded-[var(--radius-lg)] border border-line bg-panel p-5 shadow-card">
+            <h3 className="text-base font-semibold text-ink">API &amp; AI analytics</h3>
+            {stats ? (
+              <>
+                <ul className="mt-3 space-y-2 text-sm text-body">
+                  <li className="flex justify-between"><span>Route searches</span><span className="font-medium text-ink">{stats.routeSearches}</span></li>
+                  <li className="flex justify-between"><span>AI chat requests</span><span className="font-medium text-ink">{stats.aiChatRequests}</span></li>
+                  <li className="flex justify-between"><span>Gemini function calls</span><span className="font-medium text-ink">{stats.functionCalls}</span></li>
+                  <li className="flex justify-between"><span>Fallback used</span><span className="font-medium text-ink">{stats.fallbackUsed}</span></li>
+                  <li className="flex justify-between"><span>Replans</span><span className="font-medium text-ink">{stats.replans}</span></li>
+                  <li className="flex justify-between"><span>Rate-limited (429)</span><span className="font-medium text-ink">{stats.rateLimited}</span></li>
+                </ul>
+                <p className="mt-3 text-xs text-faint">{stats.privacyNote}</p>
+              </>
+            ) : (
+              <p className="mt-3 text-sm text-faint">No backend analytics loaded yet.</p>
+            )}
+          </div>
+
+          <div className="rounded-[var(--radius-lg)] border border-line bg-panel p-5 shadow-card">
+            <h3 className="text-base font-semibold text-ink">Recent audit events</h3>
+            {audit.length ? (
+              <ul className="mt-3 space-y-2 text-xs text-body">
+                {audit.slice(0, 6).map((a) => (
+                  <li key={a.id} className="rounded-[var(--radius-sm)] bg-well p-2">
+                    <span className="font-medium text-ink">{a.action}</span> · {a.target}
+                    {a.note ? <p className="mt-0.5 text-faint">{a.note}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-3 text-sm text-faint">No admin audit events recorded in this worker session yet.</p>
+            )}
+          </div>
         </div>
       </section>
     </div>

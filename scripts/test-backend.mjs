@@ -140,6 +140,18 @@ test('frontend: live GPS journey tracker and adaptive replan wired in Results', 
   assert.ok(resultsSrc.includes('<LiveJourneyTracker'), 'Results missing LiveJourneyTracker mount')
 })
 
+test('frontend: floating AiCopilot and Admin live backend panels wired', () => {
+  assert.ok(fs.existsSync(path.join(root, 'src/components/AiCopilot.tsx')), 'Missing AiCopilot.tsx')
+  const copilotSrc = read('src/components/AiCopilot.tsx')
+  assert.ok(copilotSrc.includes('/api/ai/chat'), 'AiCopilot missing /api/ai/chat integration')
+  const appSrc = read('src/App.tsx')
+  assert.ok(appSrc.includes('<AiCopilot'), 'App.tsx missing AiCopilot mount')
+  const adminSrc = read('src/pages/Admin.tsx')
+  assert.ok(adminSrc.includes('/api/admin/data-quality'), 'Admin missing data-quality panel')
+  assert.ok(adminSrc.includes('/api/analytics/summary'), 'Admin missing analytics panel')
+  assert.ok(adminSrc.includes('/api/admin/audit'), 'Admin missing audit log panel')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
