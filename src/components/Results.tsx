@@ -10,6 +10,7 @@ import { isSpeechOutputSupported, speakText, stopSpeaking } from '../lib/voice'
 import { templateExplain, type ExplainData } from '../shared/nlparse'
 import { Button } from './Button'
 import { JourneyMap } from './JourneyMap'
+import { LiveJourneyTracker } from './LiveJourneyTracker'
 import { useToast } from './Toast'
 
 const routeLabel = (id: string) => id.toUpperCase()
@@ -364,6 +365,8 @@ export function Results({ result, input }: { result: PlanResult; input: PlanInpu
         </h3>
         {selectedJourney && <JourneyMap journey={selectedJourney} lang={lang} fromId={input.fromId} toId={input.toId} />}
       </div>
+
+      {selectedJourney && <LiveJourneyTracker journey={selectedJourney} input={input} lang={lang} />}
     </div>
   )
 }

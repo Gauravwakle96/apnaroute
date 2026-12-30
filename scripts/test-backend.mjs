@@ -130,6 +130,16 @@ test('frontend: voice input wired in Planner and spoken audio wired in Results',
   assert.ok(resultsSrc.includes('stopSpeaking'), 'Results missing stopSpeaking cleanup')
 })
 
+test('frontend: live GPS journey tracker and adaptive replan wired in Results', () => {
+  assert.ok(fs.existsSync(path.join(root, 'src/components/LiveJourneyTracker.tsx')), 'Missing LiveJourneyTracker.tsx')
+  const trackerSrc = read('src/components/LiveJourneyTracker.tsx')
+  assert.ok(trackerSrc.includes('/api/journey/progress'), 'Tracker missing progress API integration')
+  assert.ok(trackerSrc.includes('/api/journey/replan'), 'Tracker missing replan API integration')
+  assert.ok(trackerSrc.includes('Vehicle GPS not connected'), 'Tracker must clearly distinguish user vs vehicle GPS')
+  const resultsSrc = read('src/components/Results.tsx')
+  assert.ok(resultsSrc.includes('<LiveJourneyTracker'), 'Results missing LiveJourneyTracker mount')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
