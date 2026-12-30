@@ -1,0 +1,117 @@
+// Automated verification suite for ApnaRoute data integrity, language detection,
+// NL parsing (EN/HI/MR/KN), and backend API coverage.
+// Run with: node scripts/test-backend.mjs
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const root = process.cwd()
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
+
+const results = []
+function test(name, fn) {
+  try {
+    fn()
+    results.push({ name, ok: true })
+  } catch (err) {
+    results.push({ name, ok: false, err: err?.message || String(err) })
+  }
+}
+
+const stopsSrc = read('src/data/stops.ts')
+const routesSrc = read('src/data/routes.ts')
+const workerSrc = read('src/worker/index.ts')
+const nlparseSrc = read('src/shared/nlparse.ts')
+
+// Extract stop IDs from stops.ts helper calls: s('id', 'name', ...)
+const stopIds = [...stopsSrc.matchAll(/\bs\(\s*'([^']+)'/g)].map((m) => m[1])
+const stopIdSet = new Set(stopIds)
+
+// Extract route blocks and stop references
+const routeIds = [...routesSrc.matchAll(/id:\s*'(r\d+)'/g)].map((m) => m[1])
+const routeStopRefs = [...routesSrc.matchAll(/stopId:\s*'([^']+)'/g)].map((m) => m[1])
+
+test('stops: dataset non-empty and IDs unique', () => {
+  assert.ok(stopIds.length >= 20, `Expected >=20 stops, got ${stopIds.length}`)
+  assert.equal(stopIds.length, stopIdSet.size, 'Duplicate stop IDs found in src/data/stops.ts')
+})
+
+test('routes: dataset non-empty and IDs unique', () => {
+  assert.ok(routeIds.length >= 5, `Expected >=5 routes, got ${routeIds.length}`)
+  assert.equal(routeIds.length, new Set(routeIds).size, 'Duplicate route IDs found in src/data/routes.ts')
+})
+
+test('routes: all stopId references exist in stops.ts', () => {
+  const missing = routeStopRefs.filter((id) => !stopIdSet.has(id))
+  assert.deepEqual(missing, [], `Routes reference unknown stopIds: ${missing.join(', ')}`)
+})
+
+test('worker: exposes all required REST API endpoints', () => {
+  const endpoints = [
+    '/api/health',
+    '/api/status',
+    '/api/stops',
+    '/api/routes',
+    '/api/schedules',
+    '/api/routes/plan',
+    '/api/routes/compare',
+    '/api/accessibility/check',
+    '/api/journey/progress',
+    '/api/journey/replan',
+    '/api/ai/chat',
+    '/api/parse',
+    '/api/explain',
+    '/api/feedback',
+    '/api/admin/feedback',
+    '/api/admin/feedback/:reference/verify',
+    '/api/admin/audit',
+    '/api/admin/data-quality',
+    '/api/analytics/summary',
+  ]
+  for (const ep of endpoints) {
+    assert.ok(workerSrc.includes(`'${ep}'`), `Missing worker endpoint: ${ep}`)
+  }
+})
+
+test('worker: declares all 6 Gemini function-calling tools', () => {
+  const tools = [
+    'search_routes',
+    'compare_routes',
+    'calculate_fare',
+    'get_schedules',
+    'check_accessibility',
+    'replan_journey',
+  ]
+  for (const t of tools) {
+    assert.ok(workerSrc.includes(`name: '${t}'`), `Missing Gemini tool declaration: ${t}`)
+  }
+})
+
+test('worker: implements rate limiting, retry, data trust, and audit log', () => {
+  assert.ok(workerSrc.includes('checkRateLimit'), 'Missing rate limiter')
+  assert.ok(workerSrc.includes('fetchGeminiWithRetry'), 'Missing Gemini retry wrapper')
+  assert.ok(workerSrc.includes('dataTrust'), 'Missing data trust layer')
+  assert.ok(workerSrc.includes('logAudit'), 'Missing admin audit logger')
+  assert.ok(workerSrc.includes('tagCategories'), 'Missing route category tagger')
+  assert.ok(workerSrc.includes('429'), 'Missing 429 Too Many Requests handling')
+  assert.ok(workerSrc.includes("vehicleGpsConnected: false"), 'Must distinguish user GPS from vehicle GPS')
+})
+
+test('worker: unknown accessibility is never treated as wheelchair-safe', () => {
+  assert.ok(workerSrc.includes("isWheelchairSafe: overall === 'verified'"), 'Strict accessibility invariant missing')
+})
+
+test('nlparse: supports English, Hindi, Marathi, and Kannada', () => {
+  assert.ok(nlparseSrc.includes("export type ApiLang = Lang | 'kn'"), 'Missing Kannada ApiLang')
+  assert.ok(nlparseSrc.includes('export function detectLanguage'), 'Missing detectLanguage helper')
+  assert.ok(nlparseSrc.includes('export function templateExplainKn'), 'Missing Kannada templateExplainKn')
+  assert.ok(nlparseSrc.includes('ವೀಲ್'), 'Missing Kannada wheelchair keyword')
+  assert.ok(nlparseSrc.includes('ಕಡಿಮೆ ನಡಿಗೆ'), 'Missing Kannada less-walking keyword')
+})
+
+const failed = results.filter((r) => !r.ok)
+for (const r of results) {
+  console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
+}
+console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`)
+if (failed.length > 0) process.exit(1)

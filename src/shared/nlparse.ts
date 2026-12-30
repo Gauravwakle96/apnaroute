@@ -7,6 +7,20 @@ import type { Priority, ProfileId } from '../data'
 import { fmtMin, toMin } from '../lib/engine'
 import type { Lang, TimeMode } from '../lib/engine'
 
+export type ApiLang = Lang | 'kn'
+
+/** Detect English, Hindi, Marathi, or Kannada from user input text. */
+export function detectLanguage(text: string): ApiLang {
+  if (/[\u0C80-\u0CFF]/.test(text)) return 'kn'
+  if (/[\u0900-\u097F]/.test(text)) {
+    if (/आहे|नाही|माझ्या|जाणे|पोहोच|कमी|स्वस्त|भाडे|वेळ|वाजता|पासून|पर्यंत/.test(text)) return 'mr'
+    return 'hi'
+  }
+  if (/\b(mujhe|jaana|jana|chahiye|sasta|rupaye|kam|baje|se|tak|kaise|kitna)\b/i.test(text)) return 'hi'
+  if (/\b(mala|jayche|pahije|swasta|rupaye|kami|vajta|pasun|paryant)\b/i.test(text)) return 'mr'
+  return 'en'
+}
+
 export type ParsedRequest = {
   fromId?: string
   toId?: string
@@ -73,17 +87,17 @@ export function parseNaturalRequest(text: string): ParseResult {
     else parsed.toId = first
   }
 
-  // Profile
-  if (/wheel\s?chair|wheelchair|divyang|disabled|व्हीलचेयर|चाक|दिव्यांग|अपंग/i.test(lower)) parsed.profile = 'wheelchair'
-  else if (/elder|elderly|old age|senior|grand|वृद्ध|ज्येष्ठ|वयोवृद्ध|आजोबा|आजी/i.test(lower)) parsed.profile = 'elderly'
-  else if (/student|college|scholar|exam|विद्यार्थी|स्टुडंट|परीक्षा|विद्यार्थ्य/i.test(lower)) parsed.profile = 'student'
-  else if (/new (to|in)|newcomer|first time|tourist|unfamiliar|नवीन|पर्यटक|पहिल्यांदा/i.test(lower)) parsed.profile = 'newcomer'
+  // Profile (EN / HI / MR / KN)
+  if (/wheel\s?chair|wheelchair|divyang|disabled|व्हीलचेयर|चाक|दिव्यांग|अपंग|ವೀಲ್\s?ಚೇರ್|ದಿವ್ಯಾಂಗ/i.test(lower)) parsed.profile = 'wheelchair'
+  else if (/elder|elderly|old age|senior|grand|वृद्ध|ज्येष्ठ|वयोवृद्ध|आजोबा|आजी|ಹಿರಿಯ|ವೃದ್ಧ/i.test(lower)) parsed.profile = 'elderly'
+  else if (/student|college|scholar|exam|विद्यार्थी|स्टुडंट|परीक्षा|विद्यार्थ्य|ವಿದ್ಯಾರ್ಥಿ|ಕಾಲೇಜು/i.test(lower)) parsed.profile = 'student'
+  else if (/new (to|in)|newcomer|first time|tourist|unfamiliar|नवीन|पर्यटक|पहिल्यांदा|ಹೊಸ|ಪ್ರವಾಸಿ/i.test(lower)) parsed.profile = 'newcomer'
 
-  // Priority
-  if (/cheap|low cost|lowest fare|सस्त|कम पैसे|कमी खर्च|स्वस्त/i.test(lower)) parsed.priority = 'cheapest'
-  else if (/fast|quick|जल्द|जलद|लवकर/i.test(lower)) parsed.priority = 'fastest'
-  else if (/less walk|less walking|kam walk|कम चल|कमी चाल|कम पैदल/i.test(lower)) parsed.priority = 'less_walking'
-  else if (/fewer transfer|less transfer|कम बदल|कमी बदल/i.test(lower)) parsed.priority = 'fewest_transfers'
+  // Priority (EN / HI / MR / KN)
+  if (/cheap|low cost|lowest fare|सस्त|कम पैसे|कमी खर्च|स्वस्त|ಅಗ್ಗ|ಕಡಿಮೆ ವೆಚ್ಚ/i.test(lower)) parsed.priority = 'cheapest'
+  else if (/fast|quick|जल्द|जलद|लवकर|ವೇಗ|ಬೇಗ/i.test(lower)) parsed.priority = 'fastest'
+  else if (/less walk|less walking|kam walk|कम चल|कमी चाल|कम पैदल|ಕಡಿಮೆ ನಡಿಗೆ/i.test(lower)) parsed.priority = 'less_walking'
+  else if (/fewer transfer|less transfer|कम बदल|कमी बदल|ಕಡಿಮೆ ಬದಲಾವಣೆ/i.test(lower)) parsed.priority = 'fewest_transfers'
 
   // Budget in rupees
   const budgetPatterns = [
@@ -244,4 +258,24 @@ export function templateExplain(lang: Lang, d: ExplainData): string {
   const accessNote = b.wheelchair === 'yes' ? ' डेमो डेटामध्ये व्हीलचेअर प्रवेशाची खात्री आहे.' : b.wheelchair === 'no' ? ' या पर्यायात एक थांबा किंवा बस व्हीलचेअरसाठी सुलभ नाही.' : ' या प्रवासाच्या काही भागात व्हीलचेअर प्रवेशाची खात्री नाही. प्रवासापूर्वी तपासा.'
   const demoNote = b.demo ? ' हा डेमो डेटा आहे, वेळा स्थानिक पातळीवर तपासा.' : ''
   return `${factsMr}${why}${budgetNote}${walkNote}${accessNote}${demoNote}`
+}
+
+/** Kannada deterministic explanation built only from route engine numbers. */
+export function templateExplainKn(d: ExplainData): string {
+  const b = d.best
+  if (d.closest) {
+    const reasons: string[] = []
+    if (d.failureReasons?.budget) reasons.push('ಬಜೆಟ್')
+    if (d.failureReasons?.walking) reasons.push('ನಡಿಗೆಯ ಮಿತಿ')
+    return `ಈ ಸಮಯದಲ್ಲಿ ನಿಮ್ಮ ${reasons.join(' ಮತ್ತು ') || 'ಮಿತಿಗಳ'} ಒಳಗೆ ಯಾವುದೇ ಪ್ರಯಾಣ ಲಭ್ಯವಿಲ್ಲ. ಹತ್ತಿರದ ಆಯ್ಕೆ ${d.closest.minutes} ನಿಮಿಷ ತೆಗೆದುಕೊಳ್ಳುತ್ತದೆ, ದರ ₹${d.closest.fare} ಮತ್ತು ${d.closest.walking} ಮೀಟರ್ ನಡಿಗೆ ಇದೆ.`
+  }
+  const facts = `ಈ ಪ್ರಯಾಣಕ್ಕೆ ಸುಮಾರು ${b.minutes} ನಿಮಿಷ ಬೇಕಾಗುತ್ತದೆ, ದರ ₹${b.fare}, ${b.walking} ಮೀಟರ್ ನಡಿಗೆ ಮತ್ತು ${b.transfers} ಬದಲಾವಣೆ${b.transfers === 1 ? '' : 'ಗಳು'} ಇವೆ.`
+  const access =
+    b.wheelchair === 'yes'
+      ? ' ಡೆಮೊ ಡೇಟಾದಲ್ಲಿ ವೀಲ್‌ಚೇರ್ ಪ್ರವೇಶ ದೃಢೀಕರಿಸಲಾಗಿದೆ.'
+      : b.wheelchair === 'no'
+        ? ' ಈ ಆಯ್ಕೆಯಲ್ಲಿ ಒಂದು ನಿಲ್ದಾಣ ಅಥವಾ ಬಸ್ ವೀಲ್‌ಚೇರ್‌ಗೆ ಸೂಕ್ತವಲ್ಲ.'
+        : ' ಈ ಪ್ರಯಾಣದ ಭಾಗಕ್ಕೆ ವೀಲ್‌ಚೇರ್ ಪ್ರವೇಶ ದೃಢೀಕರಿಸಲಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ಮುಂಚಿತವಾಗಿ ಪರಿಶೀಲಿಸಿ.'
+  const demo = b.demo ? ' ಇದು ಡೆಮೊ ಡೇಟಾ ಆಗಿರುವುದರಿಂದ ಸಮಯವನ್ನು ಸ್ಥಳೀಯವಾಗಿ ಖಚಿತಪಡಿಸಿಕೊಳ್ಳಿ.' : ''
+  return `${facts}${access}${demo}`
 }

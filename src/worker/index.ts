@@ -10,16 +10,23 @@ import {
   planJourneys,
   stopDistanceMeters,
   straightMeters,
-  toMin,
   type Journey,
-  type Lang,
   type PlanInput,
 } from '../lib/engine'
-import { validateParsed, parseNaturalRequest, templateExplain, type ExplainData } from '../shared/nlparse'
+import {
+  detectLanguage,
+  parseNaturalRequest,
+  templateExplain,
+  templateExplainKn,
+  validateParsed,
+  type ApiLang,
+  type ExplainData,
+} from '../shared/nlparse'
 
 // Worker API for ApnaRoute. Handles server-side route planning, accessibility
-// checks, GPS progress & replanning, Gemini function calling, admin data quality
-// auditing, feedback intake, and privacy-preserving analytics.
+// checks, GPS progress & replanning, Gemini function calling with retries and
+// fallback, rate limiting, admin data quality auditing, feedback verification,
+// audit logs, and privacy-preserving analytics.
 type Env = {
   ASSETS: Fetcher
   GEMINI_API_KEY?: string
@@ -36,6 +43,15 @@ type StoredFeedback = {
   description: string
   status: 'pending' | 'verified' | 'rejected'
   createdAt: string
+  verifiedAt?: string
+  reviewerNote?: string
+}
+type AuditEntry = {
+  id: string
+  action: string
+  target: string
+  note?: string
+  at: string
 }
 
 const analytics = {
@@ -43,19 +59,56 @@ const analytics = {
   aiChatRequests: 0,
   functionCalls: 0,
   aiErrors: 0,
+  aiRetries: 0,
   fallbackUsed: 0,
   replans: 0,
+  rateLimited: 0,
   byProfile: {} as Record<string, number>,
   byLanguage: {} as Record<string, number>,
   popularDestinations: {} as Record<string, number>,
 }
 
 const feedbackStore: StoredFeedback[] = []
+const auditLog: AuditEntry[] = []
 const VALID_PROFILES: ProfileId[] = ['student', 'elderly', 'wheelchair', 'newcomer', 'general']
 const VALID_PRIORITIES: Priority[] = ['balanced', 'cheapest', 'fastest', 'less_walking', 'fewest_transfers']
 
+// Simple per-client sliding-window rate limiter (in-memory per worker isolate).
+const rateBuckets = new Map<string, number[]>()
+function checkRateLimit(clientKey: string, limit: number, windowMs = 60_000): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now()
+  const cutoff = now - windowMs
+  const list = (rateBuckets.get(clientKey) ?? []).filter((t) => t > cutoff)
+  if (list.length >= limit) {
+    const oldest = list[0]
+    analytics.rateLimited++
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000)) }
+  }
+  list.push(now)
+  rateBuckets.set(clientKey, list)
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+app.use('/api/*', async (c, next) => {
+  const path = c.req.path
+  if (path === '/api/health') return next()
+  const ip = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'local'
+  const isAi = path.startsWith('/api/ai/') || path === '/api/parse' || path === '/api/explain'
+  const rl = checkRateLimit(`${ip}:${isAi ? 'ai' : 'api'}`, isAi ? 25 : 90)
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec))
+    return c.json({ error: 'Too many requests. Please slow down and try again shortly.', retryAfterSec: rl.retryAfterSec }, 429)
+  }
+  await next()
+})
+
 const inc = (map: Record<string, number>, key: string) => {
   map[key] = (map[key] ?? 0) + 1
+}
+
+function logAudit(action: string, target: string, note?: string) {
+  auditLog.unshift({ id: `AUD-${auditLog.length + 1}`, action, target, note, at: new Date().toISOString() })
+  if (auditLog.length > 200) auditLog.pop()
 }
 
 async function readBody(req: Request): Promise<Record<string, unknown> | null> {
@@ -68,7 +121,10 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 }
 
 const badJson = () => Response.json({ error: 'Send a JSON object.' }, { status: 400 })
-const asLang = (v: unknown): Lang => (v === 'hi' || v === 'mr' ? v : 'en')
+const asApiLang = (v: unknown, fallbackText?: string): ApiLang => {
+  if (v === 'en' || v === 'hi' || v === 'mr' || v === 'kn') return v
+  return fallbackText ? detectLanguage(fallbackText) : 'en'
+}
 const asProfile = (v: unknown): ProfileId => (VALID_PROFILES.includes(v as ProfileId) ? (v as ProfileId) : 'general')
 const asPriority = (v: unknown): Priority => (VALID_PRIORITIES.includes(v as Priority) ? (v as Priority) : 'balanced')
 const asNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
@@ -141,7 +197,29 @@ function suitabilityScore(j: Journey, input: PlanInput): { score: number; breakd
   }
 }
 
-function summarizeJourney(j: Journey, input: PlanInput, compareWith?: Journey) {
+function tagCategories(options: Journey[]): Map<string, string[]> {
+  const tags = new Map<string, string[]>()
+  if (options.length === 0) return tags
+  const add = (id: string, label: string) => {
+    const arr = tags.get(id) ?? []
+    if (!arr.includes(label)) arr.push(label)
+    tags.set(id, arr)
+  }
+  add(options[0].id, 'recommended')
+  const byFare = [...options].sort((a, b) => a.totalFare - b.totalFare)[0]
+  const byTime = [...options].sort((a, b) => a.totalMinutes - b.totalMinutes)[0]
+  const byWalk = [...options].sort((a, b) => a.walkingMeters - b.walkingMeters)[0]
+  const byTransfer = [...options].sort((a, b) => a.transfers - b.transfers)[0]
+  const byAccess = options.find((o) => o.wheelchair === 'yes')
+  add(byFare.id, 'cheapest')
+  add(byTime.id, 'fastest')
+  add(byWalk.id, 'least_walking')
+  add(byTransfer.id, 'fewest_transfers')
+  if (byAccess) add(byAccess.id, 'most_accessible')
+  return tags
+}
+
+function summarizeJourney(j: Journey, input: PlanInput, compareWith?: Journey, categories?: string[]) {
   const diff = compareJourneys(j, compareWith)
   const reasons: string[] = []
   if (diff) {
@@ -154,11 +232,22 @@ function summarizeJourney(j: Journey, input: PlanInput, compareWith?: Journey) {
   else if (j.wheelchair === 'unknown') reasons.push('Wheelchair access is not fully verified (unknown)')
   else reasons.push('Not wheelchair accessible on at least one segment')
 
+  const accessStatus = mapTriToStatus(j.wheelchair)
   return {
     ...j,
     departTime: fmtMin(j.departMin),
     arriveTime: fmtMin(j.arriveMin),
-    accessibilityStatus: mapTriToStatus(j.wheelchair),
+    categories: categories ?? [],
+    accessibilityStatus: accessStatus,
+    dataTrust: {
+      schedule: j.dataType === 'real' ? 'verified' : 'demo',
+      fare: 'config_estimated',
+      accessibility: accessStatus,
+      overallNote:
+        j.dataType === 'real'
+          ? 'Route data verified. Confirm live delays locally.'
+          : 'Uses demo transport data. Confirm timings and fares locally before travelling.',
+    },
     suitability: suitabilityScore(j, input),
     complexity: journeyComplexity(j),
     reasons,
@@ -241,11 +330,12 @@ function executeBackendTool(name: string, args: Record<string, unknown>): Record
     const input = parsePlanInput(args)
     if (!input) return { ok: false, error: 'Invalid origin or destination stop id.' }
     const result = planJourneys(input)
+    const tags = tagCategories(result.options)
     return {
       ok: true,
       candidateCount: result.candidateCount,
       failures: result.failures,
-      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1], tags.get(o.id))),
       closest: result.closest ? summarizeJourney(result.closest, input) : null,
     }
   }
@@ -260,9 +350,10 @@ function executeBackendTool(name: string, args: Record<string, unknown>): Record
     const comparisons = profiles.map((profile) => {
       const inp: PlanInput = { fromId, toId, time, timeMode: 'leave', profile, priority: 'balanced', budget: null, maxWalk: 1200 }
       const res = planJourneys(inp)
+      const tags = tagCategories(res.options)
       return {
         profile,
-        best: res.options[0] ? summarizeJourney(res.options[0], inp, res.options[1]) : null,
+        best: res.options[0] ? summarizeJourney(res.options[0], inp, res.options[1], tags.get(res.options[0].id)) : null,
       }
     })
     return { ok: true, fromId, toId, comparisons }
@@ -303,12 +394,13 @@ function executeBackendTool(name: string, args: Record<string, unknown>): Record
     const input = parsePlanInput(args)
     if (!input) return { ok: false, error: 'Invalid replan origin or destination stop id.' }
     const result = planJourneys(input)
+    const tags = tagCategories(result.options)
     analytics.replans++
     return {
       ok: true,
       replanned: true,
       requiresUserConfirmation: true,
-      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1], tags.get(o.id))),
       closest: result.closest ? summarizeJourney(result.closest, input) : null,
     }
   }
@@ -403,38 +495,53 @@ const GEMINI_TOOLS = [
   },
 ]
 
-async function callGemini(env: Env, prompt: string, system: string, json: boolean): Promise<string | null> {
-  if (!env.GEMINI_API_KEY) return null
-  const model = env.GEMINI_MODEL || 'gemini-2.5-flash'
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-      {
+async function fetchGeminiWithRetry(url: string, body: unknown, maxAttempts = 2): Promise<Response | null> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 500,
-            ...(json ? { responseMimeType: 'application/json' } : {}),
-          },
-        }),
-        signal: AbortSignal.timeout(9000),
-      },
-    )
-    if (!res.ok) {
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(9500),
+      })
+      if (res.ok) return res
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        analytics.aiRetries++
+        await new Promise((r) => setTimeout(r, 350 * attempt))
+        continue
+      }
+      analytics.aiErrors++
+      return null
+    } catch {
+      if (attempt < maxAttempts) {
+        analytics.aiRetries++
+        await new Promise((r) => setTimeout(r, 350 * attempt))
+        continue
+      }
       analytics.aiErrors++
       return null
     }
-    const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
-    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
-    return text.trim() || null
-  } catch {
-    analytics.aiErrors++
-    return null
   }
+  return null
+}
+
+async function callGemini(env: Env, prompt: string, system: string, json: boolean): Promise<string | null> {
+  if (!env.GEMINI_API_KEY) return null
+  const model = env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`
+  const res = await fetchGeminiWithRetry(url, {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: 500,
+      ...(json ? { responseMimeType: 'application/json' } : {}),
+    },
+  })
+  if (!res) return null
+  const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
+  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
+  return text.trim() || null
 }
 
 app.get('/api/health', (c) => c.json({ ok: true }))
@@ -446,13 +553,18 @@ app.get('/api/status', (c) =>
     model: c.env.GEMINI_MODEL || 'gemini-2.5-flash',
     routes: ROUTES.length,
     stops: STOPS.length,
+    languages: ['en', 'hi', 'mr', 'kn'],
     features: {
       routeEngine: true,
       functionCalling: true,
       accessibilityEngine: true,
       gpsProgress: true,
       replanning: true,
+      rateLimiting: true,
+      retriesAndFallback: true,
+      dataTrustLayer: true,
       dataQuality: true,
+      auditLog: true,
       analytics: true,
     },
   }),
@@ -462,7 +574,7 @@ app.get('/api/stops', (c) => c.json({ ok: true, count: STOPS.length, stops: STOP
 app.get('/api/routes', (c) => c.json({ ok: true, count: ROUTES.length, routes: ROUTES }))
 app.get('/api/schedules', (c) => c.json(executeBackendTool('get_schedules', { routeId: c.req.query('routeId') ?? '' })))
 
-// Server-side route planner endpoint with suitability score, complexity & explanations.
+// Server-side route planner endpoint with categories, suitability score, complexity & data trust.
 app.post('/api/routes/plan', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
@@ -474,12 +586,13 @@ app.post('/api/routes/plan', async (c) => {
   inc(analytics.popularDestinations, input.toId)
 
   const result = planJourneys(input)
+  const tags = tagCategories(result.options)
   return c.json({
     ok: true,
     input,
     candidateCount: result.candidateCount,
     failures: result.failures,
-    options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+    options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1], tags.get(o.id))),
     closest: result.closest ? summarizeJourney(result.closest, input) : null,
   })
 })
@@ -548,13 +661,13 @@ app.post('/api/journey/replan', async (c) => {
   return c.json(res, res.ok ? 200 : 422)
 })
 
-// Gemini Function Calling travel assistant endpoint.
+// Gemini Function Calling travel assistant endpoint (EN, HI, MR, KN + auto-detect).
 app.post('/api/ai/chat', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
   const message = typeof body.message === 'string' ? body.message.trim().slice(0, 800) : ''
   if (message.length < 2) return c.json({ error: 'Please enter a message.' }, { status: 422 })
-  const lang = asLang(body.lang)
+  const lang = asApiLang(body.lang, message)
   analytics.aiChatRequests++
   inc(analytics.byLanguage, lang)
 
@@ -594,30 +707,21 @@ app.post('/api/ai/chat', async (c) => {
   if (!c.env.GEMINI_API_KEY) return runFallback()
 
   const model = c.env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`
   const stopList = STOPS.map((s) => `${s.id}: ${s.name}`).join(', ')
   const system =
     'You are ApnaRoute AI for Chhatrapati Sambhajinagar. Never invent fares, schedules, routes, or accessibility facts. ' +
     `Always call backend tools using valid stop ids (${stopList}). Reply concisely in ${lang}.`
 
+  const firstRes = await fetchGeminiWithRetry(url, {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: message }] }],
+    tools: GEMINI_TOOLS,
+    generationConfig: { temperature: 0.1, maxOutputTokens: 600 },
+  })
+  if (!firstRes) return runFallback()
+
   try {
-    const firstRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: message }] }],
-          tools: GEMINI_TOOLS,
-          generationConfig: { temperature: 0.1, maxOutputTokens: 600 },
-        }),
-        signal: AbortSignal.timeout(10000),
-      },
-    )
-    if (!firstRes.ok) {
-      analytics.aiErrors++
-      return runFallback()
-    }
     const firstData = (await firstRes.json()) as {
       candidates?: { content?: { parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> } }[]
     }
@@ -635,30 +739,21 @@ app.post('/api/ai/chat', async (c) => {
       return { name: fc.name, args, result }
     })
 
-    const followRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [
-            { role: 'user', parts: [{ text: message }] },
-            { role: 'model', parts },
-            {
-              role: 'function',
-              parts: toolCalls.map((tc) => ({
-                functionResponse: { name: tc.name, response: tc.result },
-              })),
-            },
-          ],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
-        }),
-        signal: AbortSignal.timeout(10000),
-      },
-    )
-    if (!followRes.ok) {
-      analytics.aiErrors++
+    const followRes = await fetchGeminiWithRetry(url, {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [
+        { role: 'user', parts: [{ text: message }] },
+        { role: 'model', parts },
+        {
+          role: 'function',
+          parts: toolCalls.map((tc) => ({
+            functionResponse: { name: tc.name, response: tc.result },
+          })),
+        },
+      ],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
+    })
+    if (!followRes) {
       return c.json({ ok: true, source: 'gemini-tools-only', lang, toolCalls, reply: 'Backend tool results retrieved.' })
     }
     const followData = (await followRes.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
@@ -670,14 +765,13 @@ app.post('/api/ai/chat', async (c) => {
   }
 })
 
-// Turn a natural-language request into structured fields. Gemini extracts
-// only; the browser validates against the known stops and runs the engine.
+// Turn a natural-language request into structured fields (EN, HI, MR, KN + auto-detect).
 app.post('/api/parse', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
   const text = typeof body.text === 'string' ? body.text.trim().slice(0, 500) : ''
   if (text.length < 3) return c.json({ error: 'Please write a longer request.' }, { status: 422 })
-  const lang = asLang(body.lang)
+  const lang = asApiLang(body.lang, text)
   inc(analytics.byLanguage, lang)
 
   const fallback = parseNaturalRequest(text)
@@ -723,8 +817,7 @@ app.post('/api/parse', async (c) => {
   return c.json({ ok: true, source, parsed: merged, missing, lang })
 })
 
-// Explain a computed result. Numbers come from the route engine;
-// Gemini only rephrases them, and the template is the fallback.
+// Explain a computed result in EN, HI, MR, or KN. Numbers come strictly from the route engine.
 app.post('/api/explain', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
@@ -732,9 +825,16 @@ app.post('/api/explain', async (c) => {
   if (!data || typeof data !== 'object' || !data.best || typeof data.best.minutes !== 'number') {
     return c.json({ error: 'Missing journey data to explain.' }, { status: 422 })
   }
-  const lang = asLang(body.lang)
-  const template = templateExplain(lang, data)
-  const langName = lang === 'hi' ? 'Hindi (Devanagari)' : lang === 'mr' ? 'Marathi (Devanagari)' : 'English'
+  const lang = asApiLang(body.lang)
+  const template = lang === 'kn' ? templateExplainKn(data) : templateExplain(lang, data)
+  const langName =
+    lang === 'hi'
+      ? 'Hindi (Devanagari)'
+      : lang === 'mr'
+        ? 'Marathi (Devanagari)'
+        : lang === 'kn'
+          ? 'Kannada (Kannada script)'
+          : 'English'
   const prompt =
     `Explain this journey recommendation in ${langName}, in 2 to 4 short sentences, for a commuter. ` +
     'Use ONLY the numbers and facts in this JSON. Do not add new routes, times, prices or claims. ' +
@@ -747,7 +847,7 @@ app.post('/api/explain', async (c) => {
   return c.json({ ok: true, source: 'template', text: template, lang })
 })
 
-// Feedback intake with in-memory listing for admin verification workflow.
+// Crowd-sourced feedback intake with admin verification workflow.
 app.post('/api/feedback', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
@@ -764,10 +864,26 @@ app.post('/api/feedback', async (c) => {
   if (Object.keys(errors).length) return Response.json({ error: 'Please check the highlighted fields.', fieldErrors: errors }, { status: 422 })
   const reference = `AR-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
   feedbackStore.push({ reference, stopId, issue, description, status: 'pending', createdAt: new Date().toISOString() })
+  logAudit('feedback_submitted', reference, `${issue} at ${stopId}`)
   return c.json({ ok: true, reference, status: 'pending' }, 201)
 })
 
 app.get('/api/admin/feedback', (c) => c.json({ ok: true, count: feedbackStore.length, reports: feedbackStore }))
+
+app.post('/api/admin/feedback/:reference/verify', async (c) => {
+  const ref = c.req.param('reference')
+  const report = feedbackStore.find((r) => r.reference === ref)
+  if (!report) return c.json({ error: 'Feedback report not found.' }, { status: 404 })
+  const body = (await readBody(c.req.raw)) ?? {}
+  const decision = body.status === 'rejected' ? 'rejected' : 'verified'
+  report.status = decision
+  report.verifiedAt = new Date().toISOString()
+  if (typeof body.note === 'string') report.reviewerNote = body.note.trim().slice(0, 300)
+  logAudit(`feedback_${decision}`, ref, report.reviewerNote)
+  return c.json({ ok: true, report })
+})
+
+app.get('/api/admin/audit', (c) => c.json({ ok: true, count: auditLog.length, entries: auditLog }))
 
 app.get('/api/admin/data-quality', (c) => {
   const seenNames = new Map<string, string[]>()
