@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useLocation } from 'react-router'
 
 import { Button } from '../components/Button'
+import { CommuterCompare } from '../components/CommuterCompare'
 import { Field, Input, Select } from '../components/Field'
 import { Mark } from '../components/Logo'
 import { Results } from '../components/Results'
@@ -409,6 +410,9 @@ export function Planner() {
             </p>
           </div>
         )}
+      </section>
+      <section className="px-4 pb-10 sm:px-6">
+        <CommuterCompare fromId={fromId} toId={toId} time={time} lang={lang} />
       </section>
     </div>
   )

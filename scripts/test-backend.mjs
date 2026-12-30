@@ -174,6 +174,15 @@ test('accessibility: temporary mobility presets and visual-alerts note exist', (
   assert.ok(accSrc.includes('hearing-impaired commuters'), 'Missing hearing-impaired visual alerts note')
 })
 
+test('frontend: 3-commuter side-by-side comparison card wired in Planner', () => {
+  assert.ok(fs.existsSync(path.join(root, 'src/components/CommuterCompare.tsx')), 'Missing CommuterCompare.tsx')
+  const cmpSrc = read('src/components/CommuterCompare.tsx')
+  assert.ok(cmpSrc.includes('/api/routes/compare'), 'CommuterCompare missing /api/routes/compare integration')
+  assert.ok(cmpSrc.includes('UNKNOWN / NOT VERIFIED'), 'CommuterCompare missing strict unknown accessibility label')
+  const plannerSrc = read('src/pages/Planner.tsx')
+  assert.ok(plannerSrc.includes('<CommuterCompare'), 'Planner missing CommuterCompare mount')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
