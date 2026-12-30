@@ -1,12 +1,25 @@
 import { Hono } from 'hono'
 
-import { ROUTES, STOPS } from '../data'
+import { ROUTES, STOPS, routeById, stopById } from '../data'
+import type { Priority, ProfileId, Tri } from '../data'
+import {
+  autoFare,
+  busFare,
+  compareJourneys,
+  fmtMin,
+  planJourneys,
+  stopDistanceMeters,
+  straightMeters,
+  toMin,
+  type Journey,
+  type Lang,
+  type PlanInput,
+} from '../lib/engine'
 import { validateParsed, parseNaturalRequest, templateExplain, type ExplainData } from '../shared/nlparse'
-import type { Lang } from '../lib/engine'
 
-// Worker API for ApnaRoute. It handles the Gemini assistant and feedback
-// intake. The route engine itself runs in the browser (src/lib/engine.ts), so
-// journey planning keeps working even when this worker or Gemini is down.
+// Worker API for ApnaRoute. Handles server-side route planning, accessibility
+// checks, GPS progress & replanning, Gemini function calling, admin data quality
+// auditing, feedback intake, and privacy-preserving analytics.
 type Env = {
   ASSETS: Fetcher
   GEMINI_API_KEY?: string
@@ -14,6 +27,36 @@ type Env = {
 }
 
 const app = new Hono<{ Bindings: Env }>()
+
+type AccessStatus = 'verified' | 'not_accessible' | 'unknown' | 'outdated'
+type StoredFeedback = {
+  reference: string
+  stopId: string
+  issue: string
+  description: string
+  status: 'pending' | 'verified' | 'rejected'
+  createdAt: string
+}
+
+const analytics = {
+  routeSearches: 0,
+  aiChatRequests: 0,
+  functionCalls: 0,
+  aiErrors: 0,
+  fallbackUsed: 0,
+  replans: 0,
+  byProfile: {} as Record<string, number>,
+  byLanguage: {} as Record<string, number>,
+  popularDestinations: {} as Record<string, number>,
+}
+
+const feedbackStore: StoredFeedback[] = []
+const VALID_PROFILES: ProfileId[] = ['student', 'elderly', 'wheelchair', 'newcomer', 'general']
+const VALID_PRIORITIES: Priority[] = ['balanced', 'cheapest', 'fastest', 'less_walking', 'fewest_transfers']
+
+const inc = (map: Record<string, number>, key: string) => {
+  map[key] = (map[key] ?? 0) + 1
+}
 
 async function readBody(req: Request): Promise<Record<string, unknown> | null> {
   try {
@@ -26,6 +69,339 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 
 const badJson = () => Response.json({ error: 'Send a JSON object.' }, { status: 400 })
 const asLang = (v: unknown): Lang => (v === 'hi' || v === 'mr' ? v : 'en')
+const asProfile = (v: unknown): ProfileId => (VALID_PROFILES.includes(v as ProfileId) ? (v as ProfileId) : 'general')
+const asPriority = (v: unknown): Priority => (VALID_PRIORITIES.includes(v as Priority) ? (v as Priority) : 'balanced')
+const asNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+function mapTriToStatus(tri: Tri): AccessStatus {
+  if (tri === 'yes') return 'verified'
+  if (tri === 'no') return 'not_accessible'
+  return 'unknown'
+}
+
+function journeyComplexity(j: Journey): { level: 'simple' | 'moderate' | 'complex'; score: number; factors: string[] } {
+  const factors: string[] = []
+  let score = 0
+  if (j.transfers >= 2) {
+    score += 40
+    factors.push('Multiple transfers')
+  } else if (j.transfers === 1) {
+    score += 20
+    factors.push('One transfer')
+  }
+  if (j.walkingMeters > 800) {
+    score += 30
+    factors.push('Long walking distance')
+  } else if (j.walkingMeters > 350) {
+    score += 15
+    factors.push('Moderate walking')
+  }
+  if (j.wheelchair === 'unknown') {
+    score += 15
+    factors.push('Unverified accessibility')
+  } else if (j.wheelchair === 'no') {
+    score += 25
+    factors.push('Inaccessible segment')
+  }
+  const level = score >= 45 ? 'complex' : score >= 20 ? 'moderate' : 'simple'
+  return { level, score: Math.min(100, score), factors }
+}
+
+function suitabilityScore(j: Journey, input: PlanInput): { score: number; breakdown: Record<string, number> } {
+  const budgetScore =
+    input.budget && input.budget > 0
+      ? j.totalFare <= input.budget
+        ? Math.max(60, 100 - Math.round((j.totalFare / input.budget) * 40))
+        : Math.max(0, 60 - Math.round(((j.totalFare - input.budget) / input.budget) * 100))
+      : Math.max(40, 100 - j.totalFare)
+  const walkScore = Math.max(0, Math.min(100, 100 - Math.round((j.walkingMeters / Math.max(1, input.maxWalk)) * 60)))
+  const timeScore = Math.max(20, Math.min(100, 100 - Math.max(0, j.totalMinutes - 15) * 2))
+  const accessScore = j.wheelchair === 'yes' ? 100 : j.wheelchair === 'unknown' ? 50 : 0
+  const transferScore = Math.max(20, 100 - j.transfers * 30)
+
+  const weights =
+    input.profile === 'wheelchair'
+      ? { budget: 0.1, walk: 0.2, time: 0.1, access: 0.45, transfer: 0.15 }
+      : input.profile === 'elderly'
+        ? { budget: 0.1, walk: 0.4, time: 0.1, access: 0.15, transfer: 0.25 }
+        : input.profile === 'student'
+          ? { budget: 0.45, walk: 0.15, time: 0.2, access: 0.05, transfer: 0.15 }
+          : { budget: 0.25, walk: 0.2, time: 0.3, access: 0.1, transfer: 0.15 }
+
+  const score = Math.round(
+    budgetScore * weights.budget +
+      walkScore * weights.walk +
+      timeScore * weights.time +
+      accessScore * weights.access +
+      transferScore * weights.transfer,
+  )
+  return {
+    score,
+    breakdown: { budget: budgetScore, walking: walkScore, time: timeScore, accessibility: accessScore, transfers: transferScore },
+  }
+}
+
+function summarizeJourney(j: Journey, input: PlanInput, compareWith?: Journey) {
+  const diff = compareJourneys(j, compareWith)
+  const reasons: string[] = []
+  if (diff) {
+    if (diff.cheaperBy > 0) reasons.push(`₹${diff.cheaperBy} cheaper than next option`)
+    if (diff.fasterBy > 0) reasons.push(`${diff.fasterBy} min faster`)
+    if (diff.lessWalkBy > 0) reasons.push(`${diff.lessWalkBy} m less walking`)
+    if (diff.fewerTransfersBy > 0) reasons.push(`${diff.fewerTransfersBy} fewer transfer(s)`)
+  }
+  if (j.wheelchair === 'yes') reasons.push('Wheelchair access verified on used stops and buses')
+  else if (j.wheelchair === 'unknown') reasons.push('Wheelchair access is not fully verified (unknown)')
+  else reasons.push('Not wheelchair accessible on at least one segment')
+
+  return {
+    ...j,
+    departTime: fmtMin(j.departMin),
+    arriveTime: fmtMin(j.arriveMin),
+    accessibilityStatus: mapTriToStatus(j.wheelchair),
+    suitability: suitabilityScore(j, input),
+    complexity: journeyComplexity(j),
+    reasons,
+    whyNotNext: compareWith
+      ? {
+          journeyId: compareWith.id,
+          fareDiff: compareWith.totalFare - j.totalFare,
+          minuteDiff: compareWith.totalMinutes - j.totalMinutes,
+          walkDiff: compareWith.walkingMeters - j.walkingMeters,
+          transferDiff: compareWith.transfers - j.transfers,
+        }
+      : null,
+  }
+}
+
+function parsePlanInput(body: Record<string, unknown>): PlanInput | null {
+  const fromId = typeof body.fromId === 'string' ? body.fromId : ''
+  const toId = typeof body.toId === 'string' ? body.toId : ''
+  if (!stopById.has(fromId) || !stopById.has(toId) || fromId === toId) return null
+  const time = typeof body.time === 'string' && /^\d{1,2}:\d{2}$/.test(body.time) ? body.time : '09:00'
+  const timeMode = body.timeMode === 'arrive' ? 'arrive' : 'leave'
+  const budget = asNum(body.budget)
+  const rawWalk = asNum(body.maxWalk)
+  const maxWalk = rawWalk && rawWalk > 0 ? Math.min(5000, rawWalk) : 1200
+  return {
+    fromId,
+    toId,
+    time,
+    timeMode,
+    profile: asProfile(body.profile),
+    priority: asPriority(body.priority),
+    budget: budget && budget > 0 ? budget : null,
+    maxWalk,
+  }
+}
+
+function checkJourneyAccessibility(stopIds: string[], routeIds: string[]) {
+  const stops = stopIds.map((id) => {
+    const s = stopById.get(id)
+    return {
+      id,
+      name: s?.name ?? id,
+      status: mapTriToStatus(s?.wheelchair ?? 'unknown'),
+    }
+  })
+  const routes = routeIds.map((id) => {
+    const r = routeById.get(id)
+    return {
+      id,
+      name: r?.name ?? id,
+      status: mapTriToStatus(r?.busWheelchair ?? 'unknown'),
+    }
+  })
+  const allStatuses = [...stops.map((s) => s.status), ...routes.map((r) => r.status)]
+  const overall: AccessStatus = allStatuses.includes('not_accessible')
+    ? 'not_accessible'
+    : allStatuses.length === 0 || allStatuses.includes('unknown')
+      ? 'unknown'
+      : allStatuses.includes('outdated')
+        ? 'outdated'
+        : 'verified'
+
+  return {
+    overall,
+    isWheelchairSafe: overall === 'verified',
+    note:
+      overall === 'verified'
+        ? 'All checked stops and buses are marked accessible.'
+        : overall === 'not_accessible'
+          ? 'At least one stop or bus is confirmed not wheelchair accessible.'
+          : 'Accessibility is unknown for at least one stop or bus. Do not assume it is accessible.',
+    stops,
+    routes,
+  }
+}
+
+function executeBackendTool(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  analytics.functionCalls++
+  if (name === 'search_routes') {
+    const input = parsePlanInput(args)
+    if (!input) return { ok: false, error: 'Invalid origin or destination stop id.' }
+    const result = planJourneys(input)
+    return {
+      ok: true,
+      candidateCount: result.candidateCount,
+      failures: result.failures,
+      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+      closest: result.closest ? summarizeJourney(result.closest, input) : null,
+    }
+  }
+  if (name === 'compare_routes') {
+    const fromId = typeof args.fromId === 'string' ? args.fromId : ''
+    const toId = typeof args.toId === 'string' ? args.toId : ''
+    const time = typeof args.time === 'string' && /^\d{1,2}:\d{2}$/.test(args.time) ? args.time : '09:00'
+    if (!stopById.has(fromId) || !stopById.has(toId) || fromId === toId) {
+      return { ok: false, error: 'Invalid origin or destination stop id.' }
+    }
+    const profiles: ProfileId[] = ['student', 'elderly', 'wheelchair', 'general']
+    const comparisons = profiles.map((profile) => {
+      const inp: PlanInput = { fromId, toId, time, timeMode: 'leave', profile, priority: 'balanced', budget: null, maxWalk: 1200 }
+      const res = planJourneys(inp)
+      return {
+        profile,
+        best: res.options[0] ? summarizeJourney(res.options[0], inp, res.options[1]) : null,
+      }
+    })
+    return { ok: true, fromId, toId, comparisons }
+  }
+  if (name === 'calculate_fare') {
+    const mode = args.mode === 'auto' ? 'auto' : 'bus'
+    if (mode === 'auto') {
+      const fromId = typeof args.fromId === 'string' ? args.fromId : ''
+      const toId = typeof args.toId === 'string' ? args.toId : ''
+      const meters = asNum(args.meters) ?? (fromId && toId ? stopDistanceMeters(fromId, toId) : 0)
+      return { ok: true, mode: 'auto', meters, estimatedFareInr: autoFare(meters), source: 'config' }
+    }
+    const stopsCount = Math.max(1, Math.round(asNum(args.stopsCount) ?? 1))
+    return { ok: true, mode: 'bus', stopsCount, estimatedFareInr: busFare(stopsCount), source: 'config' }
+  }
+  if (name === 'get_schedules') {
+    const routeId = typeof args.routeId === 'string' ? args.routeId : ''
+    const routes = routeId ? ROUTES.filter((r) => r.id === routeId) : ROUTES
+    return {
+      ok: true,
+      schedules: routes.map((r) => ({
+        id: r.id,
+        name: r.name,
+        firstBus: r.firstBus,
+        lastBus: r.lastBus,
+        frequencyMin: r.frequencyMin,
+        stopsCount: r.stops.length,
+        dataType: r.dataType,
+      })),
+    }
+  }
+  if (name === 'check_accessibility') {
+    const stopIds = Array.isArray(args.stopIds) ? args.stopIds.filter((x): x is string => typeof x === 'string') : []
+    const routeIds = Array.isArray(args.routeIds) ? args.routeIds.filter((x): x is string => typeof x === 'string') : []
+    return { ok: true, ...checkJourneyAccessibility(stopIds, routeIds) }
+  }
+  if (name === 'find_alternatives' || name === 'replan_journey') {
+    const input = parsePlanInput(args)
+    if (!input) return { ok: false, error: 'Invalid replan origin or destination stop id.' }
+    const result = planJourneys(input)
+    analytics.replans++
+    return {
+      ok: true,
+      replanned: true,
+      requiresUserConfirmation: true,
+      options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+      closest: result.closest ? summarizeJourney(result.closest, input) : null,
+    }
+  }
+  return { ok: false, error: `Unknown function: ${name}` }
+}
+
+const GEMINI_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: 'search_routes',
+        description: 'Search public transport routes between two known stops in Chhatrapati Sambhajinagar.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            fromId: { type: 'STRING' },
+            toId: { type: 'STRING' },
+            time: { type: 'STRING', description: 'HH:MM 24-hour format' },
+            timeMode: { type: 'STRING', enum: ['leave', 'arrive'] },
+            profile: { type: 'STRING', enum: VALID_PROFILES },
+            priority: { type: 'STRING', enum: VALID_PRIORITIES },
+            budget: { type: 'NUMBER' },
+            maxWalk: { type: 'NUMBER' },
+          },
+          required: ['fromId', 'toId'],
+        },
+      },
+      {
+        name: 'compare_routes',
+        description: 'Compare best journey options across student, elderly, wheelchair, and general profiles.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            fromId: { type: 'STRING' },
+            toId: { type: 'STRING' },
+            time: { type: 'STRING' },
+          },
+          required: ['fromId', 'toId'],
+        },
+      },
+      {
+        name: 'calculate_fare',
+        description: 'Calculate estimated fare for bus (by stop count) or auto (by meters or stop ids).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            mode: { type: 'STRING', enum: ['bus', 'auto'] },
+            stopsCount: { type: 'NUMBER' },
+            meters: { type: 'NUMBER' },
+            fromId: { type: 'STRING' },
+            toId: { type: 'STRING' },
+          },
+          required: ['mode'],
+        },
+      },
+      {
+        name: 'get_schedules',
+        description: 'Retrieve bus route schedules, first/last bus, and frequency.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { routeId: { type: 'STRING' } },
+        },
+      },
+      {
+        name: 'check_accessibility',
+        description: 'Verify wheelchair accessibility status of specific stops and routes.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            stopIds: { type: 'ARRAY', items: { type: 'STRING' } },
+            routeIds: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+        },
+      },
+      {
+        name: 'replan_journey',
+        description: 'Find alternative routes when user deviates, changes destination, or updates constraints.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            fromId: { type: 'STRING' },
+            toId: { type: 'STRING' },
+            time: { type: 'STRING' },
+            profile: { type: 'STRING', enum: VALID_PROFILES },
+            budget: { type: 'NUMBER' },
+            maxWalk: { type: 'NUMBER' },
+          },
+          required: ['fromId', 'toId'],
+        },
+      },
+    ],
+  },
+]
 
 async function callGemini(env: Env, prompt: string, system: string, json: boolean): Promise<string | null> {
   if (!env.GEMINI_API_KEY) return null
@@ -48,11 +424,15 @@ async function callGemini(env: Env, prompt: string, system: string, json: boolea
         signal: AbortSignal.timeout(9000),
       },
     )
-    if (!res.ok) return null
+    if (!res.ok) {
+      analytics.aiErrors++
+      return null
+    }
     const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
     const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? ''
     return text.trim() || null
   } catch {
+    analytics.aiErrors++
     return null
   }
 }
@@ -66,8 +446,229 @@ app.get('/api/status', (c) =>
     model: c.env.GEMINI_MODEL || 'gemini-2.5-flash',
     routes: ROUTES.length,
     stops: STOPS.length,
+    features: {
+      routeEngine: true,
+      functionCalling: true,
+      accessibilityEngine: true,
+      gpsProgress: true,
+      replanning: true,
+      dataQuality: true,
+      analytics: true,
+    },
   }),
 )
+
+app.get('/api/stops', (c) => c.json({ ok: true, count: STOPS.length, stops: STOPS }))
+app.get('/api/routes', (c) => c.json({ ok: true, count: ROUTES.length, routes: ROUTES }))
+app.get('/api/schedules', (c) => c.json(executeBackendTool('get_schedules', { routeId: c.req.query('routeId') ?? '' })))
+
+// Server-side route planner endpoint with suitability score, complexity & explanations.
+app.post('/api/routes/plan', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  const input = parsePlanInput(body)
+  if (!input) return c.json({ error: 'Provide valid distinct fromId and toId stop ids.' }, { status: 422 })
+
+  analytics.routeSearches++
+  inc(analytics.byProfile, input.profile)
+  inc(analytics.popularDestinations, input.toId)
+
+  const result = planJourneys(input)
+  return c.json({
+    ok: true,
+    input,
+    candidateCount: result.candidateCount,
+    failures: result.failures,
+    options: result.options.map((o, i) => summarizeJourney(o, input, result.options[i + 1])),
+    closest: result.closest ? summarizeJourney(result.closest, input) : null,
+  })
+})
+
+app.post('/api/routes/compare', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  const res = executeBackendTool('compare_routes', body)
+  return c.json(res, res.ok ? 200 : 422)
+})
+
+app.post('/api/accessibility/check', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  return c.json(executeBackendTool('check_accessibility', body))
+})
+
+// User GPS journey progress and deviation detection (separate from vehicle GPS).
+app.post('/api/journey/progress', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  const lat = asNum(body.lat)
+  const lng = asNum(body.lng)
+  const stopIds = Array.isArray(body.stopIds) ? body.stopIds.filter((x): x is string => typeof x === 'string') : []
+  if (lat === null || lng === null || stopIds.length === 0) {
+    return c.json({ error: 'Provide lat, lng, and stopIds for the active journey.' }, { status: 422 })
+  }
+
+  let nearestStopId = stopIds[0]
+  let nearestMeters = Number.POSITIVE_INFINITY
+  for (const id of stopIds) {
+    const s = stopById.get(id)
+    if (!s) continue
+    const d = straightMeters(lat, lng, s.lat, s.lng)
+    if (d < nearestMeters) {
+      nearestMeters = d
+      nearestStopId = id
+    }
+  }
+  const dest = stopById.get(stopIds[stopIds.length - 1])
+  const remainingMeters = dest ? Math.round(straightMeters(lat, lng, dest.lat, dest.lng)) : null
+  const idx = stopIds.indexOf(nearestStopId)
+  const progressPercent = stopIds.length > 1 ? Math.round((idx / (stopIds.length - 1)) * 100) : 100
+  const deviated = nearestMeters > 700
+  const approachingDestination = remainingMeters !== null && remainingMeters <= 250
+
+  return c.json({
+    ok: true,
+    trackingSource: 'user_gps',
+    vehicleGpsConnected: false,
+    nearestStopId,
+    nearestStopDistanceMeters: Math.round(nearestMeters),
+    nextStopId: idx < stopIds.length - 1 ? stopIds[idx + 1] : null,
+    remainingMeters,
+    progressPercent,
+    deviated,
+    approachingDestination,
+    suggestedAction: deviated ? 'replan' : approachingDestination ? 'complete' : 'continue',
+  })
+})
+
+app.post('/api/journey/replan', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  const res = executeBackendTool('replan_journey', body)
+  return c.json(res, res.ok ? 200 : 422)
+})
+
+// Gemini Function Calling travel assistant endpoint.
+app.post('/api/ai/chat', async (c) => {
+  const body = await readBody(c.req.raw)
+  if (!body) return badJson()
+  const message = typeof body.message === 'string' ? body.message.trim().slice(0, 800) : ''
+  if (message.length < 2) return c.json({ error: 'Please enter a message.' }, { status: 422 })
+  const lang = asLang(body.lang)
+  analytics.aiChatRequests++
+  inc(analytics.byLanguage, lang)
+
+  const parsedFallback = parseNaturalRequest(message)
+  const runFallback = () => {
+    analytics.fallbackUsed++
+    const p = parsedFallback.parsed
+    if (p.fromId && p.toId && p.fromId !== p.toId) {
+      const toolOut = executeBackendTool('search_routes', {
+        fromId: p.fromId,
+        toId: p.toId,
+        time: p.time ?? '09:00',
+        timeMode: p.timeMode ?? 'leave',
+        profile: p.profile ?? 'general',
+        priority: p.priority ?? 'balanced',
+        budget: p.budget ?? null,
+        maxWalk: p.maxWalk ?? 1200,
+      })
+      return c.json({
+        ok: true,
+        source: 'fallback',
+        lang,
+        toolCalls: [{ name: 'search_routes', args: p, result: toolOut }],
+        reply: 'Found route options from the backend route engine based on your request.',
+      })
+    }
+    return c.json({
+      ok: true,
+      source: 'fallback',
+      lang,
+      toolCalls: [],
+      missing: [!p.fromId ? 'from' : null, !p.toId ? 'to' : null].filter(Boolean),
+      reply: 'Please share both your starting stop and destination so I can search verified routes.',
+    })
+  }
+
+  if (!c.env.GEMINI_API_KEY) return runFallback()
+
+  const model = c.env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const stopList = STOPS.map((s) => `${s.id}: ${s.name}`).join(', ')
+  const system =
+    'You are ApnaRoute AI for Chhatrapati Sambhajinagar. Never invent fares, schedules, routes, or accessibility facts. ' +
+    `Always call backend tools using valid stop ids (${stopList}). Reply concisely in ${lang}.`
+
+  try {
+    const firstRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: message }] }],
+          tools: GEMINI_TOOLS,
+          generationConfig: { temperature: 0.1, maxOutputTokens: 600 },
+        }),
+        signal: AbortSignal.timeout(10000),
+      },
+    )
+    if (!firstRes.ok) {
+      analytics.aiErrors++
+      return runFallback()
+    }
+    const firstData = (await firstRes.json()) as {
+      candidates?: { content?: { parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> } }[]
+    }
+    const parts = firstData.candidates?.[0]?.content?.parts ?? []
+    const calls = parts.filter((p) => p.functionCall)
+    if (calls.length === 0) {
+      const text = parts.map((p) => p.text ?? '').join('').trim()
+      return c.json({ ok: true, source: 'gemini', lang, toolCalls: [], reply: text || 'Please specify origin and destination.' })
+    }
+
+    const toolCalls = calls.map((p) => {
+      const fc = p.functionCall!
+      const args = fc.args && typeof fc.args === 'object' ? fc.args : {}
+      const result = executeBackendTool(fc.name, args)
+      return { name: fc.name, args, result }
+    })
+
+    const followRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [
+            { role: 'user', parts: [{ text: message }] },
+            { role: 'model', parts },
+            {
+              role: 'function',
+              parts: toolCalls.map((tc) => ({
+                functionResponse: { name: tc.name, response: tc.result },
+              })),
+            },
+          ],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
+        }),
+        signal: AbortSignal.timeout(10000),
+      },
+    )
+    if (!followRes.ok) {
+      analytics.aiErrors++
+      return c.json({ ok: true, source: 'gemini-tools-only', lang, toolCalls, reply: 'Backend tool results retrieved.' })
+    }
+    const followData = (await followRes.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
+    const reply = followData.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim() || 'Done.'
+    return c.json({ ok: true, source: 'gemini', lang, toolCalls, reply })
+  } catch {
+    analytics.aiErrors++
+    return runFallback()
+  }
+})
 
 // Turn a natural-language request into structured fields. Gemini extracts
 // only; the browser validates against the known stops and runs the engine.
@@ -77,6 +678,7 @@ app.post('/api/parse', async (c) => {
   const text = typeof body.text === 'string' ? body.text.trim().slice(0, 500) : ''
   if (text.length < 3) return c.json({ error: 'Please write a longer request.' }, { status: 422 })
   const lang = asLang(body.lang)
+  inc(analytics.byLanguage, lang)
 
   const fallback = parseNaturalRequest(text)
   const merged = { ...fallback.parsed }
@@ -86,7 +688,8 @@ app.post('/api/parse', async (c) => {
     'You extract travel plans for ApnaRoute, a bus and auto journey planner in Chhatrapati Sambhajinagar. ' +
     'Reply with one JSON object only. Never invent places, times, budgets or walking limits. ' +
     'Use null for anything the user did not state.'
-  const prompt = `User request (language: ${lang}):\n"""${text}"""\n\nKnown places:\n${placeList}\n\n` +
+  const prompt =
+    `User request (language: ${lang}):\n"""${text}"""\n\nKnown places:\n${placeList}\n\n` +
     'Return JSON with keys: from (place name from the list), to (place name from the list), time ("HH:MM" 24-hour), ' +
     'timeMode ("leave" if they say when to leave, "arrive" if they must reach by a time), ' +
     'profile ("student" | "elderly" | "wheelchair" | "newcomer" | "general"), ' +
@@ -108,6 +711,7 @@ app.post('/api/parse', async (c) => {
       source = 'fallback'
     }
   }
+  if (source === 'fallback') analytics.fallbackUsed++
 
   const missing: ('from' | 'to')[] = []
   if (!merged.fromId) missing.push('from')
@@ -119,7 +723,7 @@ app.post('/api/parse', async (c) => {
   return c.json({ ok: true, source, parsed: merged, missing, lang })
 })
 
-// Explain a computed result. Numbers come from the browser's route engine;
+// Explain a computed result. Numbers come from the route engine;
 // Gemini only rephrases them, and the template is the fallback.
 app.post('/api/explain', async (c) => {
   const body = await readBody(c.req.raw)
@@ -139,11 +743,11 @@ app.post('/api/explain', async (c) => {
     `\n\nA deterministic explanation you can rephrase:\n${template}`
   const text = await callGemini(c.env, prompt, 'You are the ApnaRoute mobility assistant. Reply with plain text only.', false)
   if (text && text.length <= 1000) return c.json({ ok: true, source: 'gemini', text, lang })
+  analytics.fallbackUsed++
   return c.json({ ok: true, source: 'template', text: template, lang })
 })
 
-// Feedback intake. The browser also keeps a copy in localStorage for the
-// admin view; this route validates and returns a reference.
+// Feedback intake with in-memory listing for admin verification workflow.
 app.post('/api/feedback', async (c) => {
   const body = await readBody(c.req.raw)
   if (!body) return badJson()
@@ -159,8 +763,67 @@ app.post('/api/feedback', async (c) => {
   if (description.length > 600) errors.description = 'Keep the description under 600 characters.'
   if (Object.keys(errors).length) return Response.json({ error: 'Please check the highlighted fields.', fieldErrors: errors }, { status: 422 })
   const reference = `AR-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
-  return c.json({ ok: true, reference }, 201)
+  feedbackStore.push({ reference, stopId, issue, description, status: 'pending', createdAt: new Date().toISOString() })
+  return c.json({ ok: true, reference, status: 'pending' }, 201)
 })
+
+app.get('/api/admin/feedback', (c) => c.json({ ok: true, count: feedbackStore.length, reports: feedbackStore }))
+
+app.get('/api/admin/data-quality', (c) => {
+  const seenNames = new Map<string, string[]>()
+  const missingCoordinates: string[] = []
+  const unknownWheelchairStops: string[] = []
+  for (const s of STOPS) {
+    const key = s.name.trim().toLowerCase()
+    seenNames.set(key, [...(seenNames.get(key) ?? []), s.id])
+    if (!Number.isFinite(s.lat) || !Number.isFinite(s.lng)) missingCoordinates.push(s.id)
+    if (s.wheelchair === 'unknown') unknownWheelchairStops.push(s.id)
+  }
+  const duplicateStops = [...seenNames.entries()].filter(([, ids]) => ids.length > 1).map(([name, ids]) => ({ name, ids }))
+  const invalidRouteStops: { routeId: string; stopId: string }[] = []
+  const nonMonotonicRoutes: string[] = []
+  const unknownWheelchairRoutes: string[] = []
+  for (const r of ROUTES) {
+    if (r.busWheelchair === 'unknown') unknownWheelchairRoutes.push(r.id)
+    let prev = -1
+    for (const rs of r.stops) {
+      if (!stopById.has(rs.stopId)) invalidRouteStops.push({ routeId: r.id, stopId: rs.stopId })
+      if (rs.minutes < prev && !nonMonotonicRoutes.includes(r.id)) nonMonotonicRoutes.push(r.id)
+      prev = rs.minutes
+    }
+  }
+  return c.json({
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    summary: {
+      stops: STOPS.length,
+      routes: ROUTES.length,
+      duplicateStops: duplicateStops.length,
+      missingCoordinates: missingCoordinates.length,
+      unknownWheelchairStops: unknownWheelchairStops.length,
+      unknownWheelchairRoutes: unknownWheelchairRoutes.length,
+      invalidRouteStops: invalidRouteStops.length,
+      nonMonotonicRoutes: nonMonotonicRoutes.length,
+    },
+    issues: {
+      duplicateStops,
+      missingCoordinates,
+      unknownWheelchairStops,
+      unknownWheelchairRoutes,
+      invalidRouteStops,
+      nonMonotonicRoutes,
+    },
+  })
+})
+
+app.get('/api/analytics/summary', (c) =>
+  c.json({
+    ok: true,
+    privacyNote: 'Aggregated counters only. Raw user GPS history is not stored.',
+    ...analytics,
+    feedbackReports: feedbackStore.length,
+  }),
+)
 
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404))
 
