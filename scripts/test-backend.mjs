@@ -152,6 +152,16 @@ test('frontend: floating AiCopilot and Admin live backend panels wired', () => {
   assert.ok(adminSrc.includes('/api/admin/audit'), 'Admin missing audit log panel')
 })
 
+test('db & docs: D1/SQLite migration schema and demo script exist', () => {
+  assert.ok(fs.existsSync(path.join(root, 'migrations/0001_init.sql')), 'Missing migrations/0001_init.sql')
+  const sql = read('migrations/0001_init.sql')
+  for (const tbl of ['stops', 'routes', 'route_stops', 'feedback_reports', 'audit_log', 'analytics_events']) {
+    assert.ok(sql.includes(`CREATE TABLE IF NOT EXISTS ${tbl}`), `Missing table ${tbl} in migration`)
+  }
+  assert.ok(sql.includes("'unknown'"), 'Migration missing unknown accessibility CHECK constraint')
+  assert.ok(fs.existsSync(path.join(root, 'DEMO_SCENARIOS.md')), 'Missing DEMO_SCENARIOS.md')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)
