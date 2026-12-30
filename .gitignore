@@ -11,3 +11,10 @@ __pycache__
 *.pyc
 .DS_Store
 *.log
+.venv/
+
+# Local database and temp files
+*.db
+*.db-wal
+*.db-shm
+apnaroute-gemini/_probe.py
