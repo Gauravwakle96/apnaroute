@@ -121,6 +121,15 @@ test('frontend: PWA manifest, service worker, voice helper, and Leaflet OSM map 
   assert.ok(indexHtml.includes('/sw.js'), 'Service worker not registered in index.html')
 })
 
+test('frontend: voice input wired in Planner and spoken audio wired in Results', () => {
+  const plannerSrc = read('src/pages/Planner.tsx')
+  const resultsSrc = read('src/components/Results.tsx')
+  assert.ok(plannerSrc.includes('listenOnce'), 'Planner missing voice listenOnce integration')
+  assert.ok(plannerSrc.includes('isVoiceInputSupported'), 'Planner missing voice capability check')
+  assert.ok(resultsSrc.includes('speakText'), 'Results missing spoken instructions speakText integration')
+  assert.ok(resultsSrc.includes('stopSpeaking'), 'Results missing stopSpeaking cleanup')
+})
+
 const failed = results.filter((r) => !r.ok)
 for (const r of results) {
   console.log(`${r.ok ? 'PASS' : 'FAIL'} - ${r.name}${r.ok ? '' : `: ${r.err}`}`)

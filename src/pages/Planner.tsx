@@ -1,4 +1,4 @@
-import { ArrowRightLeft, Search, Sparkles } from 'lucide-react'
+import { ArrowRightLeft, Mic, MicOff, Search, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useLocation } from 'react-router'
 
@@ -14,6 +14,7 @@ import { nowHHMM, planJourneys, type Lang, type PlanInput, type PlanResult, type
 import { t } from '../lib/i18n'
 import { uid, useStore } from '../lib/store'
 import { useDocumentTitle } from '../lib/useDocumentTitle'
+import { isVoiceInputSupported, listenOnce } from '../lib/voice'
 import { parseNaturalRequest, type ParsedRequest } from '../shared/nlparse'
 
 const PROFILE_KEYS: Record<ProfileId, string> = {
@@ -60,6 +61,8 @@ export function Planner() {
   const [nlText, setNlText] = useState('')
   const [nlBusy, setNlBusy] = useState(false)
   const [nlNote, setNlNote] = useState<{ source: 'gemini' | 'fallback' | 'ask'; text: string } | null>(null)
+  const [listening, setListening] = useState(false)
+  const stopListenRef = useRef<(() => void) | null>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
   const location = useLocation()
 
@@ -238,6 +241,32 @@ export function Planner() {
               <Button type="submit" icon={<Sparkles className="size-4" aria-hidden />} loading={nlBusy} disabled={!nlText.trim()}>
                 {nlBusy ? t(lang, 'assistant.thinking') : t(lang, 'assistant.button')}
               </Button>
+              {isVoiceInputSupported() && (
+                <Button
+                  type="button"
+                  variant={listening ? 'pine' : 'outline'}
+                  size="sm"
+                  icon={listening ? <MicOff className="size-4" aria-hidden /> : <Mic className="size-4" aria-hidden />}
+                  aria-pressed={listening}
+                  aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+                  onClick={() => {
+                    if (listening) {
+                      stopListenRef.current?.()
+                      setListening(false)
+                      return
+                    }
+                    setListening(true)
+                    stopListenRef.current = listenOnce(
+                      lang,
+                      (spoken) => setNlText((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken)),
+                      (err) => setNlNote({ source: 'ask', text: `Voice input unavailable: ${err}` }),
+                      () => setListening(false),
+                    )
+                  }}
+                >
+                  {listening ? 'Stop' : 'Speak'}
+                </Button>
+              )}
               {settings.lang !== 'en' && (
                 <span className="text-xs text-faint">{t(lang, 'assistant.source.fallback')}</span>
               )}

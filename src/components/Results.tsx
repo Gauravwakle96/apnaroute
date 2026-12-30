@@ -1,4 +1,4 @@
-import { Accessibility, AlertTriangle, Bookmark, Clock, Copy, Footprints, IndianRupee, Info } from 'lucide-react'
+import { Accessibility, AlertTriangle, Bookmark, Clock, Copy, Footprints, IndianRupee, Info, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { CONFIG, routeById, stopName } from '../data'
@@ -6,6 +6,7 @@ import { compareJourneys, fmtMin, type Journey, type Lang, type PlanInput, type 
 import { t } from '../lib/i18n'
 import { postJson } from '../lib/api'
 import { useStore, uid, type SavedJourney } from '../lib/store'
+import { isSpeechOutputSupported, speakText, stopSpeaking } from '../lib/voice'
 import { templateExplain, type ExplainData } from '../shared/nlparse'
 import { Button } from './Button'
 import { JourneyMap } from './JourneyMap'
@@ -86,6 +87,7 @@ function JourneyCard({
 }) {
   const toast = useToast()
   const { addSaved, saved } = useStore()
+  const [speaking, setSpeaking] = useState(false)
   const steps = buildSteps(j, lang, input)
   const reasons = whyItems(j, next, lang, optionsCount, index === 0)
   const savedLabel = `${stopName(input.fromId, lang)} → ${stopName(input.toId, lang)} · ${j.id}`
@@ -205,6 +207,25 @@ function JourneyCard({
         <Button variant="ghost" size="sm" icon={<Copy className="size-4" aria-hidden />} onClick={copy}>
           {t(lang, 'results.share')}
         </Button>
+        {isSpeechOutputSupported() && (
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={speaking ? <VolumeX className="size-4" aria-hidden /> : <Volume2 className="size-4" aria-hidden />}
+            aria-pressed={speaking}
+            onClick={() => {
+              if (speaking) {
+                stopSpeaking()
+                setSpeaking(false)
+                return
+              }
+              const ok = speakText(steps.join('. '), lang)
+              setSpeaking(ok)
+            }}
+          >
+            {speaking ? 'Stop audio' : 'Listen'}
+          </Button>
+        )}
       </div>
 
       {j.legs.some((l) => l.mode === 'auto') && <p className="text-xs text-faint">{t(lang, 'results.autoNote')}</p>}
